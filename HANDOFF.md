@@ -1,58 +1,38 @@
 # Clean PvP Queue handoff
 
-Clean PvP Queue is a WoW Forever addon for the Clean PvP community. Members list premade battleground groups, fill a raid, split it into parties of 5 and queue all parties together so they land in the same battleground. Version 0.10.0 runs on Forever 1.60.1 (build 71139, Interface 16001). Nothing past the test mode has run with real parties yet.
+Clean PvP Queue is a WoW Forever 1.60.1 addon (verified on UI build 71346, resources build 71139, Interface 16001) for running 2x5 and 3x5 battleground premade sessions with synchronized queueing, dedicated per-session chat channels, role and spec highlights, and a FIFO waiting list.
 
 ## Where things are
 
-- Repo: github.com/miyankooo/CleanPvPQueue, private.
-- Local clone: ~/Developer/CleanPvPQueue, symlinked as `/Applications/World of Warcraft/_forever_/Interface/AddOns/CleanPvPQueue`. Edits show in game after a `/reload`. A new file or a toc change needs a full game restart.
-- Saved data: `WTF/Account/MARCOV/SavedVariables/CleanPvPQueue.lua`.
-- Discord: discord.gg/4y4HVYP2dB.
+- Repo: github.com/miyankooo/CleanPvPQueue
+- Local clone: ~/Developer/CleanPvPQueue, symlinked as `/Applications/World of Warcraft/_forever_/Interface/AddOns/CleanPvPQueue`.
+- Saved data: `WTF/Account/<ACCOUNT>/SavedVariables/CleanPvPQueue.lua`.
 
 ## Files
 
 | File | What it holds |
 |---|---|
-| `CleanPvPQueue.toc` | Interface, version, icon 2565243 and load order |
-| `Core.lua` | names, the hidden channel, listings, the community gate, Ask to Join, slash commands and the minimap button |
-| `Premade.lua` | the four step flow, party sync, the synced queue, verdicts, ready check, Deserter, AFK and the head count |
-| `Test.lua` | test mode with made-up players |
-| `Window.lua` | the window, its list rows, the bottom bar and the Check PvP copy dialog |
-| `Libs/` | LibStub, CallbackHandler, LibDataBroker and LibDBIcon for the minimap button only |
+| `CleanPvPQueue.toc` | Interface 16001, version 1.0.0, icon 2565243, load order |
+| `Core.lua` | names, secret-value guards, Forever spec/role/iLvl/rank detection, inspect queue, lobby & session channels, priority whisper transport, slash commands, minimap launcher |
+| `Session.lua` | Session IDs, running sessions directory (no LFG board), 2x5/3x5 party slots, applicants & FIFO waiting list, cross-party invites + `InviteUnit` overflow hook, kick requests, leader handover, `/reload` recovery |
+| `Sync.lua` | direct-whisper NTP clock sync (`GetTimePreciseSec`), latency-compensated frame-accurate `OnUpdate` auto-queue, calibrated queue/pop spread verdicts, combat-safe `PVPReadyDialog` NO/WAIT overlay |
+| `Window.lua` | Blizzard-native `ButtonFrameTemplate` window on the 4 px / 8 px grid (no custom themes), two-column Ongoing Session Browser, Active Session 2x5/3x5 tab, copy dialogs |
+| `Libs/` | LibStub, CallbackHandler, LibDataBroker, LibDBIcon for the minimap button only |
 
 ## How it works
 
-- Every member joins the hidden channel `CPQ` and talks over hidden addon messages with prefix `CleanPvPQueue`, tab separated. The message kinds are listed in the header comments of `Core.lua` and `Premade.lua`.
-- Only members of community club ID 217005992 get the addon. Anyone else gets Ask to Join, and members with the community's invite link privilege whisper them the link.
-- A listed group fills a raid, picks party leaders with I'll Lead, splits with Split Raid and then queues.
-- Party sync skips the raid. A party leader adds other leaders by name, each accepts and the parties stay as they are. Only the leaders need the addon.
-- The queue counts down 10 seconds on every screen. At zero each leader's addon picks the battlemaster's queue option, found by its gossip icon 132051. Pops within 1.5 seconds mean YES, otherwise NO.
-- Players are keyed as `First-Surname` and shown as `First Surname`.
+- Every session has a shareable ID such as `CPQ-wild-rabbit-howling` and a dedicated temporary WoW chat channel `CPQwildrabbithowling` (alphanumeric, max 31 characters).
+- Everyone in the session with the addon auto-joins that session chat channel in `DEFAULT_CHAT_FRAME` so all 2 or 3 groups talk in one channel; leaving the session leaves the channel.
+- Addon channels always join after existing channels (never `/1`).
+- Lobby channel `CPQ` lists ongoing sessions with live member previews. Players join a session by ID, join an open party slot, apply to an open player slot, or join the FIFO waiting list.
+- Before and during countdown, leaders run a 5-packet direct whisper `PING`/`PONG` NTP sync (`GetTimePreciseSec`), confirm armed via `GOA`, subtract `1.5 * RTT` for Blizzard's two-round-trip battlemaster flow, and fire `C_GossipInfo.SelectOption` from `OnUpdate` at the same server instant.
 
-## Commands
+## Opening the window
 
-- `/cpq` opens the window. `/cpq minimap` shows or hides the minimap button.
-- `/cpq all <message>` posts a message in every party's chat through its leader.
-- `/cpq test` runs a 15 player premade, `/cpq test no` the same ending in NO and `/cpq test sync` a party sync that starts alone.
+- Click the minimap button, click Clean PvP Queue in the Addon Compartment, or type `/cpq`.
 
 ## Checking code
-
-Every Lua file must compile under LuaJIT, which has the client's Lua 5.1 limits. No output means it passed.
 
 ```sh
 find . -name '*.lua' -not -path './Libs/*' -exec luajit -b {} /dev/null \;
 ```
-
-Verify every API against the Forever source with the `wow-forever-dev` skill before using it.
-
-## Open
-
-- The whole flow still needs a test with two or three real parties: auto queue at zero, the wrong battleground check, party sync whispers and the head count inside.
-- Unconfirmed: that members' clients report club ID 217005992 (`/dump C_Club.GetSubscribedClubs()`), that the battlemaster's queue option carries icon 132051 and that whispers to `First-Surname` reach the right player.
-- The Invite button for join requests needs an invite link created once in the community's Invite Members window.
-- Players without the addon still leave the raid themselves after Split Raid. Their new leader then invites them on their own.
-
-## Rules for this addon
-
-- The sync ideas come from Sakarnet Sync by Erk. Its code is private and is never copied, and Clean PvP Queue never speaks its protocol without his agreement.
-- UI uses Blizzard templates, atlases, fonts and colours only, on the 8 px grid, as the `wow-forever-dev` skill's design reference sets out.

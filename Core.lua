@@ -1,60 +1,27 @@
 local addonName, ns = ...
 
--- Premade battlegrounds for the Clean PvP community. Every member with the addon joins one hidden temporary chat
--- channel, CPQ, and sends addon messages on it, so only members who run the addon see them, and nothing shows in
--- chat. Checked on 1.60.1 (71139):
--- * JoinTemporaryChannel, GetChannelName and LeaveChannelByName are in Resources/GlobalAPI.lua. A channel no chat
---   frame lists prints no notices (Blizzard_ChatFrameBase/Mainline/ChatFrameOverrides.lua:347-367).
--- * C_ChatInfo.SendAddonMessage takes "CHANNEL" with the channel's number as target (SendAddonMessageResult has
---   InvalidChannel and ChannelThrottle, ChatConstantsDocumentation.lua:161-162).
--- * C_Club reads return nothing until the clubs load (RequiresClubsInitialized), and GetSubscribedClubs and
---   CHAT_MSG_CHANNEL_NOTICE's text turn secret in a chat lockdown (SecretInChatMessagingLockdown).
--- * Access: only members of the one community, by its club ID, get the addon's groups. Anyone else gets Ask to Join,
---   which sends Y (class and level) on the channel. Members who hold the community's canGetTicket privilege see the
---   request and whisper Blizzard's invite link, as the community's own Link to Chat builds it
---   (Blizzard_Communities/CommunitiesTicketManagerDialog.lua:514-523). Joining the community starts the addon.
---
--- Listing messages are tab-separated: N (a new group), U (a group repeated or changed), D (a group delisted) and Q (a
--- member asking for every group, answered with U). N and U carry the leader's class, battleground, size, players in
--- the group, needs, note and the addon's version. Premade.lua handles the rest. Forever names are a first name and a surname, unique per
--- region: UnitName returns both, and Blizzard joins them with a hyphen where no unit is at hand
--- (UnitPopupSharedUtil.GetFullPlayerName, Blizzard_UnitPopup/Mainline/UnitPopupUtils.lua:124-131). The addon keys
--- every player by that "First-Surname" form and shows "First Surname" as the game does.
+-- Clean PvP Queue core: names, secret-value guards, Forever spec/role/iLvl/rank detection,
+-- lobby and per-session chat channels, direct priority whisper transport, slash commands,
+-- and minimap launcher. Verified on Forever 1.60.1 (UI build 71346, resources build 71139).
 
 local PREFIX = "CleanPvPQueue"
-local CHANNEL = "CPQ" -- one channel for every listing and every team
-local REFRESH, EXPIRY = 120, 300 -- seconds: a leader repeats a group this often, others drop one not heard for EXPIRY
-local REQUEST_LIFE, ASK_AGAIN = 900, 60 -- seconds an officer keeps a join request, and until a player may ask again
-local SOUND = SOUNDKIT.UI_GROUP_FINDER_RECEIVE_APPLICATION -- the Group Finder's new applicant ping, SoundKit 47615
+local LOBBY_CHANNEL = "CPQ"
+local CHANNEL_MAX_LEN = 31 -- CreateChannelPopupEditBoxTemplate letters="31"
+local INSPECT_INTERVAL = 1.25
+local INSPECT_TTL = 180
+local QUEUE_DRAIN_INTERVAL = 0.06
 
--- The community the addon serves. Its club ID is the server's identity for it, the same for every member, so another
--- community named Clean PvP never counts. Read from the addon's channel name, CPQ217005992, on 2026-11-29.
-ns.COMMUNITY = "Clean PvP"
-ns.CLUB_ID = "217005992"
-ns.DISCORD = "discord.gg/4y4HVYP2dB"
+ns.PREFIX = PREFIX
+ns.LOBBY_CHANNEL = LOBBY_CHANNEL
+ns.title = C_AddOns.GetAddOnMetadata(addonName, "Title") or "Clean PvP Queue"
+ns.VERSION = C_AddOns.GetAddOnMetadata(addonName, "Version") or "1.0.0"
+ns.ICON = 2565243 -- interface/icons/ui_alliance_7legionmedal.blp
 
-ns.title = C_AddOns.GetAddOnMetadata(addonName, "Title")
-local VERSION = C_AddOns.GetAddOnMetadata(addonName, "Version")
--- interface/icons/ui_alliance_7legionmedal.blp: the toc's IconTexture, the minimap button and the window portrait.
-ns.ICON = 2565243
-ns.listings = {} -- leader -> { name, class, bg, size, count, needs, note, timer, isSelf }
-ns.form = { size = 10, needs = {} } -- what the player lists: bg, size, needs (token -> true), note
-ns.SIZES = { 5, 10, 15 }
-
--- What a group can ask for: the three roles, then the classes in Blizzard's own order (FrameXMLBase/Camelot/Constants.lua).
 ns.ROLES = { "TANK", "HEALER", "DAMAGER" }
-ns.NEEDS = { "TANK", "HEALER", "DAMAGER", unpack(CLASS_SORT_ORDER) }
-local needNames = { TANK = TANK, HEALER = HEALER, DAMAGER = DAMAGER }
+ns.ROLE_NAMES = { TANK = TANK, HEALER = HEALER, DAMAGER = DAMAGER }
 local classNames = LocalizedClassList()
 
-function ns.ClassColored(class, text)
-  local color = class and classNames[class] and C_ClassColor.GetClassColor(class)
-  return color and color:WrapTextInColorCode(text) or text
-end
-
-for _, class in ipairs(CLASS_SORT_ORDER) do
-  needNames[class] = ns.ClassColored(class, classNames[class] or class)
-end
+-- Secret value guard (restrictions.md) ---------------------------------------------------------------------------
 
 function ns.CanAccess(value)
   if type(value) == "nil" then return true end
@@ -62,323 +29,703 @@ function ns.CanAccess(value)
   return ok and accessible == true
 end
 
+function ns.SafeString(value)
+  if not ns.CanAccess(value) or type(value) ~= "string" then return nil end
+  return value
+end
+
+function ns.SafeNumber(value)
+  if not ns.CanAccess(value) or type(value) ~= "number" then return nil end
+  return value
+end
+
+function ns.Plain(text)
+  return ((text or ""):gsub("|", "||"))
+end
+
 function ns.Print(message)
   print(NORMAL_FONT_COLOR:WrapTextInColorCode("[" .. ns.title .. "]") .. ": " .. message)
 end
 
-function ns.NeedName(token)
-  return needNames[token]
+-- Names and formatting -------------------------------------------------------------------------------------------
+
+function ns.ClassColored(class, text)
+  local color = class and classNames[class] and C_ClassColor.GetClassColor(class)
+  return color and color:WrapTextInColorCode(text) or text
 end
 
--- "Healer, Warrior, Mage" from "HEALER,WARRIOR,MAGE". Tokens this client doesn't know are left out.
-function ns.NeedText(needs)
-  local names = {}
-  for token in needs:gmatch("[^,]+") do names[#names + 1] = needNames[token] end
-  return table.concat(names, ", ")
+function ns.ClassName(class)
+  return class and classNames[class] or class or ""
 end
 
 function ns.FullName(name, surname)
+  if not ns.CanAccess(name) or not name or name == "" then return nil end
+  if not ns.CanAccess(surname) then surname = nil end
   return surname and surname ~= "" and (name .. "-" .. surname) or name
 end
 
--- "First-Surname" from any form a name arrives in: "First Surname", "First-Surname" or the first name alone.
 function ns.Canonical(name)
+  if not ns.CanAccess(name) or type(name) ~= "string" then return "" end
+  name = strtrim(name)
   local first, surname = name:match("^([^%s%-]+)[%s%-]+([^%s%-]+)")
-  return first and ns.FullName(first, surname) or name
+  return first and (first .. "-" .. surname) or name
 end
 
 function ns.Display(name)
+  if not name then return "" end
   return (name:gsub("%-", " ", 1))
 end
 
-function ns.LeaderName(listing)
-  return ns.ClassColored(listing.class, ns.Display(listing.name))
+function ns.RoleIconAtlas(role)
+  if role == "TANK" or role == "HEALER" or role == "DAMAGER" then
+    return GetMicroIconForRole(role)
+  end
+  return GetMicroIconForRole("DAMAGER")
 end
 
--- The player's Check PvP page: region, surname, then first name, both spelled as in game, since the site matches
--- them case-sensitively. Every byte but an ASCII letter or digit is percent-encoded. Checked in Chrome on 2026-11-28
--- with characters in all four regions, Hangul and Hanzi names among them. Forever names are unique per region, so the
--- page needs no realm or ruleset. Nil for a name without a surname or a region without Forever.
+function ns.RoleIconMarkup(role, size)
+  size = size or 14
+  return CreateAtlasMarkup(ns.RoleIconAtlas(role), size, size)
+end
+
+function ns.ClassIconAtlas(class)
+  return class and ("classicon-" .. class:lower()) or nil
+end
+
 local CHECK_PVP_REGIONS = { US = "us", EU = "eu", KR = "kr", TW = "tw" }
 
-local function Encode(part)
+local function PercentEncode(part)
   return (part:gsub("[^%w]", function(char) return ("%%%02X"):format(char:byte()) end))
 end
 
 function ns.CheckPvPLink(name)
-  local first, surname = name:match("^([^%-]+)%-(.+)$")
+  local first, surname = (name or ""):match("^([^%-]+)%-(.+)$")
   local region = CHECK_PVP_REGIONS[GetCurrentRegionName()]
   if not (first and region) then return nil end
-  return ("https://forever.check-pvp.fr/%s/%s/%s"):format(region, Encode(surname), Encode(first))
+  return ("https://forever.check-pvp.fr/%s/%s/%s"):format(region, PercentEncode(surname), PercentEncode(first))
 end
 
-function ns.GroupSize()
-  return ns.group.Size()
+-- Session IDs and channel naming ---------------------------------------------------------------------------------
+
+local WORDS_ADJ = {
+  "wild", "swift", "iron", "bold", "grim", "keen", "frost", "storm", "dusk", "bright",
+  "fierce", "silent", "stone", "amber", "scarlet", "silver", "crimson", "ashen", "golden", "shadow",
+  "brisk", "sharp", "fleet", "stout", "red", "blue", "dark", "proud", "lunar", "solar",
+}
+local WORDS_NOUN = {
+  "rabbit", "wolf", "falcon", "badger", "raven", "tiger", "boar", "lynx", "otter", "viper",
+  "eagle", "fox", "stag", "bear", "hawk", "hound", "owl", "crane", "shark", "ram",
+  "mantis", "panther", "cobra", "bison", "condor", "drake", "griffin", "wyvern", "jackal", "marten",
+}
+local WORDS_VERB = {
+  "howling", "prowling", "charging", "leaping", "gliding", "roaring", "hunting", "dashing", "striking", "soaring",
+  "stalking", "racing", "raiding", "guarding", "pushing", "rushing", "diving", "sprinting", "blazing", "surging",
+}
+
+function ns.GenerateSessionId()
+  local a = WORDS_ADJ[math.random(#WORDS_ADJ)]
+  local b = WORDS_NOUN[math.random(#WORDS_NOUN)]
+  local c = WORDS_VERB[math.random(#WORDS_VERB)]
+  return ("CPQ-%s-%s-%s"):format(a, b, c)
 end
 
--- Text from another player shows as typed: escape codes such as links and textures stay plain.
-local function Plain(text)
-  return ((text or ""):gsub("|", "||"))
+-- Turns any typed input ("wild-rabbit-howling" or "CPQ-wild-rabbit-howling" or "wild rabbit") into "CPQ-wild-rabbit-howling".
+function ns.NormalizeSessionId(raw)
+  if type(raw) ~= "string" then return nil end
+  local cleaned = strtrim(raw):lower():gsub("[%s_]+", "-"):gsub("[^a-z0-9%-]", ""):gsub("%-+", "-"):gsub("^%-", ""):gsub("%-$", "")
+  if cleaned == "" then return nil end
+  cleaned = cleaned:gsub("^cpq%-?", "")
+  if cleaned == "" then return nil end
+  -- Keep the derived channel name within WoW's 31-character channel limit ("CPQ" + up to 28 alphanumeric chars).
+  local out, alpha = {}, 0
+  for i = 1, #cleaned do
+    local ch = cleaned:sub(i, i)
+    if ch == "-" then
+      if #out > 0 and out[#out] ~= "-" then out[#out + 1] = ch end
+    elseif alpha < (CHANNEL_MAX_LEN - 3) then
+      out[#out + 1] = ch
+      alpha = alpha + 1
+    end
+  end
+  local slug = table.concat(out):gsub("%-$", "")
+  if slug == "" then return nil end
+  return "CPQ-" .. slug
 end
 
--- The redraw for the window, which Window.lua sets. Nothing is drawn while it is hidden.
-function ns.Refresh()
-  if ns.window and ns.window:IsShown() then ns.UpdateWindow() end
+-- WoW custom chat channel names reject hyphens and spaces, max 31 characters.
+function ns.SessionChannelName(sessionId)
+  local norm = ns.NormalizeSessionId(sessionId)
+  if not norm then return nil end
+  local slug = norm:sub(5):gsub("[^a-z0-9]", "")
+  if slug == "" then return nil end
+  return ("CPQ" .. slug):sub(1, CHANNEL_MAX_LEN)
 end
 
--- What a player outside the community reads at login.
-function ns.JoinText()
-  return ("You are not in the %s community yet. Type /cpq and press Ask to Join, or find us on Discord: %s.")
-    :format(ns.COMMUNITY, ns.DISCORD)
+-- Spec, Role, iLvl, and PvP Rank on Forever 1.60.1 (build 71346) -------------------------------------------------
+
+local SHORT_SPECS = {
+  ["Arms"] = "Arms", ["Fury"] = "Fury", ["Protection"] = "Prot",
+  ["Holy"] = "Holy", ["Retribution"] = "Ret",
+  ["Beast Mastery"] = "BM", ["Marksmanship"] = "MM", ["Survival"] = "Surv",
+  ["Assassination"] = "Assa", ["Combat"] = "Combat", ["Subtlety"] = "Sub",
+  ["Discipline"] = "Disc", ["Shadow"] = "Shadow",
+  ["Elemental"] = "Ele", ["Enhancement"] = "Enh", ["Restoration"] = "Resto",
+  ["Arcane"] = "Arcane", ["Fire"] = "Fire", ["Frost"] = "Frost",
+  ["Affliction"] = "Affli", ["Demonology"] = "Demo", ["Destruction"] = "Destro",
+  ["Balance"] = "Boomie", ["Feral Combat"] = "Feral", ["Feral"] = "Feral",
+}
+
+function ns.ShortSpec(spec)
+  if not spec or spec == "" then return "" end
+  return SHORT_SPECS[spec] or spec:sub(1, 6)
 end
 
--- Channel ---------------------------------------------------------------------------------------------------------
-
-local function ChannelIndex()
-  return ns.channel and (GetChannelName(ns.channel)) or 0
+function ns.InferRole(class, spec)
+  if not spec or spec == "" then
+    if class == "PRIEST" then return "HEALER" end
+    return "DAMAGER"
+  end
+  local s = spec:lower()
+  if s:find("holy", 1, true) or s:find("disc", 1, true) or s:find("restor", 1, true) then
+    return "HEALER"
+  end
+  if s:find("prot", 1, true) then
+    return "TANK"
+  end
+  return "DAMAGER"
 end
 
-function ns.IsReady()
-  return ChannelIndex() > 0 and not C_ChatInfo.InChatMessagingLockdown()
+function ns.DetectSpecFromConfig(configID)
+  if not (configID and C_Traits and C_Traits.GetConfigInfo) then return nil end
+  local ok, info = pcall(C_Traits.GetConfigInfo, configID)
+  if not (ok and info and info.treeIDs and info.treeIDs[1]) then return nil end
+  local treeID = info.treeIDs[1]
+  local okDisp, displayInfos = pcall(C_Traits.GetGroupDisplayInfoByTreeID, treeID)
+  if not (okDisp and displayInfos and #displayInfos > 0) then return nil end
+  local groupIDs = {}
+  for i, d in ipairs(displayInfos) do groupIDs[i] = d.groupID end
+  local okCur, currencyInfos = pcall(C_Traits.GetGroupCurrencyInfo, configID, groupIDs)
+  if not (okCur and currencyInfos) then return nil end
+  local spentByGroup = {}
+  for _, ci in ipairs(currencyInfos) do
+    local spent = ci.currencyInfos and ci.currencyInfos[1] and ci.currencyInfos[1].spent or 0
+    spentByGroup[ci.traitNodeGroupID] = spent
+  end
+  local bestName, bestSpent = nil, 0
+  for _, d in ipairs(displayInfos) do
+    local spent = spentByGroup[d.groupID] or 0
+    if spent > bestSpent then
+      bestSpent = spent
+      bestName = d.displayName
+    end
+  end
+  return bestName
 end
 
-local function Message(...)
-  return table.concat({ ... }, "\t")
+function ns.GetMySpec()
+  local configID
+  if C_SpecializationInfo and C_SpecializationInfo.GetActiveSpecGroup and C_SpecializationInfo.GetCombatConfigIDForSpecGroup then
+    local grp = C_SpecializationInfo.GetActiveSpecGroup()
+    if grp then configID = C_SpecializationInfo.GetCombatConfigIDForSpecGroup(grp) end
+  end
+  if not configID and C_ClassTalents and C_ClassTalents.GetActiveConfigID then
+    configID = C_ClassTalents.GetActiveConfigID()
+  end
+  local spec = ns.DetectSpecFromConfig(configID)
+  return spec or ""
 end
 
--- Test mode sends nothing: its group exists on this client only.
-function ns.Send(...)
-  if ns.IsReady() and not ns.test then C_ChatInfo.SendAddonMessage(PREFIX, Message(...), "CHANNEL", tostring(ChannelIndex())) end
+function ns.GetMyRole()
+  local spec = ns.GetMySpec()
+  local key = (ns.class or "") .. ":" .. spec
+  local override = ns.db and ns.db.roleOverride and ns.db.roleOverride[key]
+  if override == "TANK" or override == "HEALER" or override == "DAMAGER" then
+    return override
+  end
+  return ns.InferRole(ns.class, spec)
+end
+
+function ns.SetMyRole(role)
+  if role ~= "TANK" and role ~= "HEALER" and role ~= "DAMAGER" then return end
+  local spec = ns.GetMySpec()
+  local key = (ns.class or "") .. ":" .. spec
+  ns.db.roleOverride[key] = role
+  if ns.OnSelfProfileChanged then ns.OnSelfProfileChanged() end
+  ns.Refresh()
+end
+
+function ns.GetMyItemLevel()
+  local _, equipped = GetAverageItemLevel()
+  return math.floor(ns.SafeNumber(equipped) or 0)
+end
+
+function ns.GetMyPvPRank()
+  if C_MajorFactions and C_MajorFactions.GetMajorFactionProgressionInfo then
+    local ok, info = pcall(C_MajorFactions.GetMajorFactionProgressionInfo, 2800)
+    if ok and info and ns.CanAccess(info.renownLevel) and info.renownLevel and info.renownLevel > 0 then
+      return math.min(14, math.max(0, info.renownLevel))
+    end
+  end
+  if UnitPVPRank then
+    local raw = ns.SafeNumber(UnitPVPRank("player"))
+    if raw and raw > 4 then return math.min(14, raw - 4) end
+  end
+  return 0
+end
+
+-- Inspect cache for teammates without the addon ------------------------------------------------------------------
+
+ns.inspectCache = {} -- Canonical name -> { spec, role, ilvl, at }
+local inspectQueue = {} -- array of unit tokens
+local inspectPending -- { unit, guid, name, class, started }
+local inspectTimer
+
+local INSPECT_SLOTS = { 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 }
+
+local function ComputeUnitItemLevel(unit)
+  local total, count, missing = 0, 0, 0
+  for _, slot in ipairs(INSPECT_SLOTS) do
+    local link = GetInventoryItemLink(unit, slot)
+    if link and ns.CanAccess(link) then
+      local ilvl = C_Item and C_Item.GetDetailedItemLevelInfo and C_Item.GetDetailedItemLevelInfo(link)
+      if type(ilvl) == "number" and ilvl > 0 then
+        total, count = total + ilvl, count + 1
+      end
+    else
+      missing = missing + 1
+    end
+  end
+  if count >= 12 and missing <= 5 then
+    return math.floor(total / count + 0.5)
+  end
+  return 0
+end
+
+local function ProcessInspectQueue()
+  if InCombatLockdown() or inspectPending then return end
+  if InspectFrame and InspectFrame:IsShown() then return end
+  while #inspectQueue > 0 do
+    local unit = table.remove(inspectQueue, 1)
+    if UnitExists(unit) and UnitIsConnected(unit) and not UnitIsUnit(unit, "player") then
+      local name = ns.FullName(UnitName(unit))
+      local guid = ns.SafeString(UnitGUID(unit))
+      local cached = name and ns.inspectCache[name]
+      if name and guid and (not cached or GetTime() - cached.at > INSPECT_TTL) and CanInspect(unit, false) then
+        local class = select(2, UnitClass(unit))
+        inspectPending = {
+          unit = unit, guid = guid, name = name,
+          class = ns.CanAccess(class) and class or nil,
+          started = GetTime(),
+        }
+        NotifyInspect(unit)
+        C_Timer.After(2.5, function()
+          if inspectPending and inspectPending.guid == guid then
+            inspectPending = nil
+            ClearInspectPlayer()
+          end
+        end)
+        return
+      end
+    end
+  end
+end
+
+function ns.QueuePartyInspects()
+  if InCombatLockdown() or not IsInGroup() or IsInRaid() then return end
+  wipe(inspectQueue)
+  for i = 1, GetNumSubgroupMembers() do
+    inspectQueue[#inspectQueue + 1] = "party" .. i
+  end
+  if not inspectTimer then
+    inspectTimer = C_Timer.NewTicker(INSPECT_INTERVAL, ProcessInspectQueue)
+  end
+end
+
+local function OnInspectReady(guid)
+  if not inspectPending or not ns.CanAccess(guid) or guid ~= inspectPending.guid then return end
+  local pending = inspectPending
+  inspectPending = nil
+  local configID = Constants and Constants.TraitConsts and Constants.TraitConsts.INSPECT_TRAIT_CONFIG_ID or -1
+  local spec = ns.DetectSpecFromConfig(configID) or ""
+  local ilvl = UnitExists(pending.unit) and ComputeUnitItemLevel(pending.unit) or 0
+  local prev = ns.inspectCache[pending.name]
+  ns.inspectCache[pending.name] = {
+    spec = spec ~= "" and spec or (prev and prev.spec or ""),
+    role = ns.InferRole(pending.class, spec ~= "" and spec or (prev and prev.spec or "")),
+    ilvl = ilvl > 0 and ilvl or (prev and prev.ilvl or 0),
+    at = GetTime(),
+  }
+  ClearInspectPlayer()
+  if ns.OnInspectUpdated then ns.OnInspectUpdated(pending.name) end
+end
+
+-- Channels (Lobby + Per-Session Chat Channel) --------------------------------------------------------------------
+
+ns.lobbyReady = false
+ns.sessionChannel = nil -- e.g. "CPQwildrabbithowling"
+ns.sessionChannelFull = false
+
+local function ChannelNumber(name)
+  if not name or name == "" then return 0 end
+  local id = GetChannelName(name)
+  return (type(id) == "number" and id > 0) and id or 0
+end
+
+function ns.CountJoinedChannels()
+  local list = { GetChannelList() }
+  -- GetChannelList returns triples: id, name, disabled
+  return math.floor(#list / 3)
+end
+
+function ns.GetSessionChannelNumber()
+  return ChannelNumber(ns.sessionChannel)
+end
+
+local function ChatFrameHasChannel(frame, chanName)
+  if not (frame and frame.channelList) then return false end
+  local upper = chanName:upper()
+  for _, existing in pairs(frame.channelList) do
+    if type(existing) == "string" and existing:upper() == upper then return true end
+  end
+  return false
+end
+
+local function EnsureVisibleInDefaultChat(chanName)
+  if not (chanName and DEFAULT_CHAT_FRAME) then return end
+  if not ChatFrameHasChannel(DEFAULT_CHAT_FRAME, chanName) then
+    if DEFAULT_CHAT_FRAME.AddChannel then
+      DEFAULT_CHAT_FRAME:AddChannel(chanName)
+    elseif AddChatWindowChannel then
+      AddChatWindowChannel(DEFAULT_CHAT_FRAME:GetID(), chanName)
+    end
+  end
+end
+
+local function IsAddonChannelName(name)
+  if type(name) ~= "string" then return false end
+  local lower = name:lower()
+  if lower == LOBBY_CHANNEL:lower() then return true end
+  if ns.sessionChannel and lower == ns.sessionChannel:lower() then return true end
+  return false
+end
+
+-- Ensures addon channels (CPQ and CPQ<slug>) always sit AFTER the player's own channels, never in /1.
+local function EnsureChannelAtEnd(chanName)
+  if not (chanName and C_ChatInfo and C_ChatInfo.SwapChatChannelsByChannelIndex) then return end
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  local myIdx = ChannelNumber(chanName)
+  if myIdx <= 0 then return end
+
+  local list = { GetChannelList() }
+  local occupied = {}
+  local maxOther = 0
+  for i = 1, #list, 3 do
+    local id, name = list[i], list[i + 1]
+    if type(id) == "number" and id > 0 then
+      occupied[id] = name
+      if not IsAddonChannelName(name) and id > maxOther then
+        maxOther = id
+      end
+    end
+  end
+
+  if maxOther == 0 or myIdx > maxOther then return end
+
+  -- Prefer moving directly into the first free slot AFTER maxOther (e.g. slot 9 when 1..8 are used)
+  -- so none of the player's existing channel numbers shift.
+  local targetSlot
+  for s = maxOther + 1, 10 do
+    if not occupied[s] then
+      targetSlot = s
+      break
+    end
+  end
+
+  if targetSlot then
+    C_ChatInfo.SwapChatChannelsByChannelIndex(myIdx, targetSlot)
+  else
+    -- All slots up to 10 are occupied: bubble addon channel cleanly to the end.
+    for s = myIdx, maxOther - 1 do
+      C_ChatInfo.SwapChatChannelsByChannelIndex(s, s + 1)
+    end
+  end
+end
+
+function ns.JoinLobbyChannel()
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  if ChannelNumber(LOBBY_CHANNEL) > 0 then
+    EnsureChannelAtEnd(LOBBY_CHANNEL)
+    ns.lobbyReady = true
+    if ns.OnLobbyReady then ns.OnLobbyReady() end
+    return
+  end
+  JoinTemporaryChannel(LOBBY_CHANNEL)
+end
+
+-- Joins the session's dedicated chat channel and shows it in the default chat frame so all 2 or 3 groups can talk.
+function ns.JoinSessionChannel(sessionId)
+  local chanName = ns.SessionChannelName(sessionId)
+  if not chanName then return nil end
+  if ns.sessionChannel and ns.sessionChannel ~= chanName then
+    ns.LeaveSessionChannel()
+  end
+  ns.sessionChannel = chanName
+  ns.sessionChannelFull = false
+  if C_ChatInfo.InChatMessagingLockdown() then return chanName end
+  if ChannelNumber(chanName) > 0 then
+    EnsureChannelAtEnd(chanName)
+    EnsureVisibleInDefaultChat(chanName)
+    if ns.OnSessionChannelReady then ns.OnSessionChannelReady(chanName) end
+  else
+    JoinTemporaryChannel(chanName, nil, DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME:GetID() or 1, 1)
+    C_Timer.After(1.5, function()
+      if ns.sessionChannel ~= chanName then return end
+      if ChannelNumber(chanName) > 0 then
+        ns.sessionChannelFull = false
+        EnsureChannelAtEnd(chanName)
+        EnsureVisibleInDefaultChat(chanName)
+        if ns.OnSessionChannelReady then ns.OnSessionChannelReady(chanName) end
+      elseif ns.CountJoinedChannels() >= 10 then
+        ns.sessionChannelFull = true
+        ns.Print(("Could not join session chat %s because you already have 10 chat channels. Leave one with /leave <channel>, then click Rejoin Chat."):format(chanName))
+      end
+      ns.Refresh()
+    end)
+  end
+  return chanName
+end
+
+function ns.LeaveSessionChannel()
+  local chanName = ns.sessionChannel
+  ns.sessionChannel = nil
+  ns.sessionChannelFull = false
+  if not chanName then return end
+  if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.RemoveChannel then
+    DEFAULT_CHAT_FRAME:RemoveChannel(chanName)
+  elseif RemoveChatWindowChannel and DEFAULT_CHAT_FRAME then
+    RemoveChatWindowChannel(DEFAULT_CHAT_FRAME:GetID(), chanName)
+  end
+  if ChannelNumber(chanName) > 0 then
+    LeaveChannelByName(chanName)
+  end
+end
+
+-- Transport: Urgent Direct Whispers + Deduped Non-Urgent Queue ---------------------------------------------------
+
+local function Encode(...)
+  local n = select("#", ...)
+  local parts = {}
+  for i = 1, n do
+    local v = select(i, ...)
+    parts[i] = v == nil and "" or tostring(v)
+  end
+  return table.concat(parts, "\t")
+end
+
+local outQueue = {}
+local drainTicker
+
+local function TrySend(chatType, target, payload)
+  if C_ChatInfo.InChatMessagingLockdown() then return true end
+  if chatType == "CHANNEL" then
+    local num = ChannelNumber(target)
+    if num <= 0 then return false end
+    local res = C_ChatInfo.SendAddonMessage(PREFIX, payload, "CHANNEL", tostring(num))
+    return res == Enum.SendAddonMessageResult.Success
+  else
+    local res = C_ChatInfo.SendAddonMessage(PREFIX, payload, chatType, target)
+    return res == Enum.SendAddonMessageResult.Success
+  end
+end
+
+local function DrainOutQueue()
+  if #outQueue == 0 then
+    if drainTicker then drainTicker:Cancel(); drainTicker = nil end
+    return
+  end
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  -- Per-route throttle isolation: a throttled channel never stalls free whispers in the same tick.
+  local blocked = {}
+  local sent = 0
+  local i = 1
+  while i <= #outQueue and sent < 4 do
+    local item = outQueue[i]
+    local route = item.chatType == "CHANNEL" and ("C:" .. item.target) or ("W:" .. (item.target or ""))
+    if blocked[route] then
+      i = i + 1
+    else
+      if TrySend(item.chatType, item.target, item.payload) then
+        table.remove(outQueue, i)
+        sent = sent + 1
+      else
+        item.tries = item.tries + 1
+        if item.tries >= 6 then
+          table.remove(outQueue, i)
+        else
+          blocked[route] = true
+          i = i + 1
+        end
+      end
+    end
+  end
+end
+
+local function EnqueueSend(chatType, target, payload, dedupKey)
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  if dedupKey then
+    for i = #outQueue, 1, -1 do
+      if outQueue[i].dedupKey == dedupKey then
+        outQueue[i].payload = payload
+        return
+      end
+    end
+  end
+  outQueue[#outQueue + 1] = { chatType = chatType, target = target, payload = payload, dedupKey = dedupKey, tries = 0 }
+  if not drainTicker then
+    drainTicker = C_Timer.NewTicker(QUEUE_DRAIN_INTERVAL, DrainOutQueue)
+  end
+end
+
+-- Urgent direct whisper: bypasses queue immediately for PING, PONG, GO, ABORT, BM, Q, POP.
+function ns.WhisperUrgent(target, ...)
+  if not target or target == "" or target == ns.me or C_ChatInfo.InChatMessagingLockdown() then return end
+  local payload = Encode(...)
+  if not TrySend("WHISPER", target, payload) then
+    EnqueueSend("WHISPER", target, payload)
+  end
 end
 
 function ns.Whisper(target, ...)
-  if not C_ChatInfo.InChatMessagingLockdown() and not ns.test then C_ChatInfo.SendAddonMessage(PREFIX, Message(...), "WHISPER", target) end
+  if not target or target == "" or target == ns.me or C_ChatInfo.InChatMessagingLockdown() then return end
+  EnqueueSend("WHISPER", target, Encode(...), nil)
 end
 
--- Listings --------------------------------------------------------------------------------------------------------
-
-local function Drop(sender)
-  local listing = ns.listings[sender]
-  if not listing then return end
-  if listing.timer then listing.timer:Cancel() end
-  ns.listings[sender] = nil
-  ns.OnDelisted(sender)
-  ns.Refresh()
+function ns.WhisperLatest(dedupTag, target, ...)
+  if not target or target == "" or target == ns.me or C_ChatInfo.InChatMessagingLockdown() then return end
+  EnqueueSend("WHISPER", target, Encode(...), "W:" .. target .. ":" .. dedupTag)
 end
 
-local function Store(sender, class, bg, size, count, needs, note)
-  local listing = ns.listings[sender] or { name = sender }
-  if listing.timer then listing.timer:Cancel() end
-  listing.class, listing.bg, listing.size, listing.count, listing.needs, listing.note = class, bg, size, count, needs, note
-  listing.timer = C_Timer.NewTimer(EXPIRY, function() Drop(sender) end)
-  ns.listings[sender] = listing
-  ns.Refresh()
-  return listing
+function ns.SendLobby(dedupTag, ...)
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  if ChannelNumber(LOBBY_CHANNEL) <= 0 then return end
+  local payload = Encode(...)
+  local key = dedupTag and ("L:" .. dedupTag) or nil
+  EnqueueSend("CHANNEL", LOBBY_CHANNEL, payload, key)
 end
 
-local function Notify(listing)
-  local link = GetPlayerLink(listing.name, "[" .. ns.LeaderName(listing) .. "]")
-  local line = ("%s is forming a %d player %s group."):format(link, listing.size, listing.bg)
-  local needs = ns.NeedText(listing.needs)
-  if needs ~= "" then line = line .. " Needs " .. needs .. "." end
-  ns.Print(line)
-  PlaySound(SOUND)
+function ns.SendSession(dedupTag, ...)
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  if not ns.sessionChannel or ChannelNumber(ns.sessionChannel) <= 0 then return end
+  local payload = Encode(...)
+  local key = dedupTag and ("S:" .. dedupTag) or nil
+  EnqueueSend("CHANNEL", ns.sessionChannel, payload, key)
 end
 
--- Says once per newer version that a member runs one, since the queue needs every leader on the same messages.
-local newest = VERSION
-local function CheckVersion(version)
-  local mine, theirs = { strsplit(".", newest) }, { strsplit(".", version or "") }
+-- Direct PARTY/RAID addon relay so teammates with the addon receive countdowns and verdicts
+-- even if their custom session chat channel is still joining or hit the 10-channel cap.
+function ns.SendOwnPartyAddon(...)
+  if C_ChatInfo.InChatMessagingLockdown() or not IsInGroup() then return end
+  local chatType = IsInRaid() and "RAID" or "PARTY"
+  C_ChatInfo.SendAddonMessage(PREFIX, Encode(...), chatType)
+end
+
+function ns.SendPartyChat(text)
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  if IsInGroup() then
+    C_ChatInfo.SendChatMessage(text, IsInRaid() and "RAID" or "PARTY")
+  end
+end
+
+function ns.SendSessionChat(text)
+  text = strtrim(text or "")
+  if text == "" or C_ChatInfo.InChatMessagingLockdown() then return false end
+  local num = ns.GetSessionChannelNumber()
+  if num <= 0 then return false end
+  C_ChatInfo.SendChatMessage(text, "CHANNEL", nil, tostring(num))
+  return true
+end
+
+-- Version check --------------------------------------------------------------------------------------------------
+
+local newestVersion = ns.VERSION
+function ns.CheckVersion(version)
+  if not version or version == "" then return end
+  local mine = { strsplit(".", newestVersion) }
+  local theirs = { strsplit(".", version) }
   for i = 1, 3 do
     local have, seen = tonumber(mine[i]) or 0, tonumber(theirs[i]) or 0
     if seen ~= have then
       if seen > have then
-        newest = version
-        ns.Print(("Version %s is out. Update so your queue stays in sync with the group."):format(version))
+        newestVersion = version
+        ns.Print(("Version %s is available. Update so your queue stays in sync."):format(version))
       end
       return
     end
   end
 end
 
-local function OnMessage(prefix, text, _, sender)
-  if C_ChatInfo.InChatMessagingLockdown() or prefix ~= PREFIX then return end
-  sender = ns.Canonical(sender)
-  if sender == ns.me then return end
-  local kind, a, b, c, d, e, f, g = strsplit("\t", text)
-  if kind == "Q" then
-    if ns.mine then ns.Send("U", ns.mine) end
-  elseif kind == "Y" then
-    ns.OnJoinRequest(sender, a, b)
-  elseif kind == "D" then
-    Drop(sender)
-  elseif (kind == "N" or kind == "U") and b and b ~= "" then
-    local listing = Store(sender, a, Plain(b), tonumber(c) or 10, tonumber(d) or 1, e or "", Plain(f))
-    if kind == "N" then Notify(listing) end
-    CheckVersion(g)
-  else
-    ns.OnPremadeMessage(kind, sender, a, b, c, d, e, f)
+-- Refresh hook ---------------------------------------------------------------------------------------------------
+
+function ns.Refresh()
+  if ns.window and ns.window:IsShown() and ns.UpdateWindow then
+    ns.UpdateWindow()
   end
 end
 
--- Lists the player's group, or sends the change when it is listed already. A ticker repeats it while listed, so
--- members who miss it, or whose copy runs out, get it again.
-function ns.List()
-  local form, needs = ns.form, {}
-  for _, token in ipairs(ns.NEEDS) do
-    if form.needs[token] then needs[#needs + 1] = token end
-  end
-  needs = table.concat(needs, ",")
-  local note = (form.note or ""):gsub("\t", " ")
-  local count = ns.GroupSize()
-  local isNew = not ns.mine
-  ns.mine = Message(ns.class, form.bg, form.size, count, needs, note, VERSION)
-  ns.Send(isNew and "N" or "U", ns.mine)
-  ns.listings[ns.me] = { name = ns.me, class = ns.class, bg = form.bg, size = form.size, count = count, needs = needs,
-    note = Plain(note), isSelf = true }
-  ns.ticker = ns.ticker or C_Timer.NewTicker(REFRESH, function() ns.Send("U", ns.mine) end)
-  ns.Refresh()
-end
-
--- Sends the listing again when the group's size changed, so the community sees how full it is.
-function ns.UpdateCount()
-  local own = ns.listings[ns.me]
-  if own and own.count ~= ns.GroupSize() then ns.List() end
-end
-
-function ns.Delist()
-  if not ns.mine then return end
-  ns.Send("D")
-  ns.ticker:Cancel()
-  ns.ticker, ns.mine, ns.listings[ns.me] = nil, nil, nil
-  ns.Refresh()
-end
-
--- Community -------------------------------------------------------------------------------------------------------
-
--- The community's club ID, false when the player isn't in it, or nil while the clubs can't be read: in a chat lockdown
--- or before they load.
-local function FindCommunity()
-  if C_ChatInfo.InChatMessagingLockdown() then return nil end
-  local clubs = C_Club.GetSubscribedClubs()
-  if not clubs then return nil end
-  for _, club in ipairs(clubs) do
-    if tostring(club.clubId) == ns.CLUB_ID then return club.clubId end
-  end
-  return false
-end
-
--- Whether this member may hand out the community's invite link, as its owner, leaders and moderators can.
-local function CanInvite()
-  return ns.clubId ~= nil and C_Club.GetClubPrivileges(ns.clubId).canGetTicket
-end
-
-local function SendAsk()
-  ns.Send("Y", ns.class, UnitLevel("player"))
-end
-
--- Asks the community's officers for an invite on the addon's channel. It repeats at every login until the player is
--- in, since officers may be offline.
-function ns.AskToJoin()
-  ns.db.asked, ns.askedAt = true, GetTime()
-  ns.channel = CHANNEL
-  if ChannelIndex() > 0 then SendAsk() else JoinTemporaryChannel(CHANNEL) end
-  C_Timer.After(ASK_AGAIN, ns.Refresh)
-  ns.Refresh()
-end
-
-function ns.CanAskAgain()
-  return GetTime() - (ns.askedAt or -ASK_AGAIN) >= ASK_AGAIN
-end
-
--- Requests from players outside the community, for members who can invite: name -> { class, level, timer, invited }.
-ns.requests = {}
-function ns.OnJoinRequest(sender, class, level)
-  if ns.member ~= true or not CanInvite() then return end
-  local request = ns.requests[sender]
-  if request then
-    request.timer:Cancel()
-  else
-    request = {}
-    ns.requests[sender] = request
-    ns.Print(("%s asks to join the %s community. Type /cpq to send the invite."):format(
-      GetPlayerLink(sender, "[" .. ns.ClassColored(class, ns.Display(sender)) .. "]"), ns.COMMUNITY))
-    PlaySound(SOUND)
-  end
-  request.class, request.level = class, tonumber(level) or 0
-  request.timer = C_Timer.NewTimer(REQUEST_LIFE, function()
-    ns.requests[sender] = nil
-    ns.Refresh()
-  end)
-  ns.Refresh()
-end
-
--- The community's first invite link, as Blizzard's Link to Chat takes it, once the server sent its links.
-local function Ticket()
-  return ns.clubId and C_Club.GetTickets(ns.clubId)[1]
-end
-
-function ns.HasTicket()
-  return Ticket() ~= nil
-end
-
-function ns.SendInvite(name)
-  local ticket = Ticket()
-  if not ticket then return end
-  C_ChatInfo.SendChatMessage(("Your invite to %s: %s"):format(ns.COMMUNITY,
-    GetClubTicketLink(ticket.ticketId, ns.COMMUNITY, Enum.ClubType.Character)), "WHISPER", nil, name)
-  ns.requests[name].invited = true
-  ns.Refresh()
-end
-
--- Joins the community's channel, or warns once per session when the player isn't a member. Runs again when the clubs
--- load and when the player joins a community, so joining it from the invite starts the addon without a /reload.
-local warned = false
-local function StartCommunity()
-  if ns.member then return end
-  local clubId = FindCommunity()
-  if clubId == nil then return end
-  ns.member, ns.clubId = clubId ~= false, clubId or nil
-  if ns.member then
-    ns.db.asked = nil
-    ns.channel = CHANNEL
-    -- After a /reload the channel is still joined; otherwise the join notice sends the query.
-    if ChannelIndex() > 0 then ns.Send("Q") else JoinTemporaryChannel(CHANNEL) end
-    if CanInvite() then C_Club.RequestTickets(clubId) end
-  else
-    if not warned then ns.Print(ns.JoinText()) end
-    warned = true
-    if ns.db.asked and not ns.channel then ns.AskToJoin() end
-  end
-  ns.Refresh()
-end
-
--- Events ----------------------------------------------------------------------------------------------------------
+-- Events ---------------------------------------------------------------------------------------------------------
 
 local events = CreateFrame("Frame")
 events:RegisterEvent("ADDON_LOADED")
 events:SetScript("OnEvent", function(self, event, ...)
   if event == "CHAT_MSG_ADDON" then
-    OnMessage(...)
+    local prefix, text, distribution, sender = ...
+    if C_ChatInfo.InChatMessagingLockdown() or prefix ~= PREFIX then return end
+    sender = ns.Canonical(sender)
+    if sender == "" or sender == ns.me then return end
+    if ns.OnAddonMessage then
+      ns.OnAddonMessage(distribution, sender, strsplit("\t", text))
+    end
   elseif event == "CHAT_MSG_CHANNEL_NOTICE" then
-    if select(9, ...) == ns.channel then
-      if ChannelIndex() > 0 then
-        if ns.member then ns.Send("Q") elseif ns.db.asked then SendAsk() end
+    local noticeType = select(1, ...)
+    local chanName = select(9, ...)
+    if not ns.CanAccess(chanName) then return end
+    if chanName == LOBBY_CHANNEL then
+      if ChannelNumber(LOBBY_CHANNEL) > 0 then
+        EnsureChannelAtEnd(LOBBY_CHANNEL)
+        ns.lobbyReady = true
+        if ns.OnLobbyReady then ns.OnLobbyReady() end
+      else
+        ns.lobbyReady = false
       end
       ns.Refresh()
+    elseif ns.sessionChannel and chanName and chanName:lower() == ns.sessionChannel:lower() then
+      if ChannelNumber(ns.sessionChannel) > 0 then
+        ns.sessionChannelFull = false
+        EnsureChannelAtEnd(ns.sessionChannel)
+        EnsureVisibleInDefaultChat(ns.sessionChannel)
+        if ns.OnSessionChannelReady then ns.OnSessionChannelReady(ns.sessionChannel) end
+      end
+      ns.Refresh()
+    elseif noticeType == "YOU_JOINED" or noticeType == "YOU_CHANGED" then
+      -- If a zone or permanent channel finished joining after our addon channels, keep addon channels at the end.
+      if ChannelNumber(LOBBY_CHANNEL) > 0 then EnsureChannelAtEnd(LOBBY_CHANNEL) end
+      if ns.sessionChannel and ChannelNumber(ns.sessionChannel) > 0 then EnsureChannelAtEnd(ns.sessionChannel) end
     end
-  elseif event == "INITIAL_CLUBS_LOADED" or event == "CLUB_ADDED" then
-    StartCommunity()
-  elseif event == "CLUB_TICKETS_RECEIVED" then
+  elseif event == "INSPECT_READY" then
+    OnInspectReady(...)
+  elseif event == "TRAIT_CONFIG_UPDATED" or event == "PLAYER_EQUIPMENT_CHANGED" then
+    if ns.OnSelfProfileChanged then ns.OnSelfProfileChanged() end
     ns.Refresh()
-  elseif ... == addonName then
+  elseif event == "ADDON_LOADED" and ... == addonName then
     self:UnregisterEvent("ADDON_LOADED")
     CleanPvPQueueDB = CleanPvPQueueDB or {}
     ns.db = CleanPvPQueueDB
     ns.db.position = ns.db.position or {}
     ns.db.minimap = ns.db.minimap or {}
-    ns.db.battlemasters = ns.db.battlemasters or {} -- battlemaster NPC ID -> the battleground he queues for
-    ns.db.collapsed = ns.db.collapsed or {} -- list header -> true while collapsed
+    ns.db.battlemasters = ns.db.battlemasters or {}
+    ns.db.bmOptions = ns.db.bmOptions or {}
+    ns.db.roleOverride = ns.db.roleOverride or {}
+    ns.db.autoQueue = ns.db.autoQueue ~= false
     C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
   end
 end)
@@ -388,53 +735,46 @@ EventUtil.ContinueOnPlayerLogin(function()
   ns.class = select(2, UnitClass("player"))
   events:RegisterEvent("CHAT_MSG_ADDON")
   events:RegisterEvent("CHAT_MSG_CHANNEL_NOTICE")
-  events:RegisterEvent("INITIAL_CLUBS_LOADED")
-  events:RegisterEvent("CLUB_ADDED")
-  events:RegisterEvent("CLUB_TICKETS_RECEIVED")
+  events:RegisterEvent("INSPECT_READY")
+  events:RegisterEvent("TRAIT_CONFIG_UPDATED")
+  events:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
   ns.SetupLauncher()
-  StartCommunity()
+  -- Wait for Blizzard's default zone and permanent channels (/1..N) to load first so CPQ joins at the end.
+  local loginAttempts = 0
+  local function DeferredChannelStartup()
+    loginAttempts = loginAttempts + 1
+    if ns.CountJoinedChannels() == 0 and loginAttempts < 5 then
+      C_Timer.After(2.0, DeferredChannelStartup)
+      return
+    end
+    ns.JoinLobbyChannel()
+    if ns.RestoreSavedSession then ns.RestoreSavedSession() end
+  end
+  C_Timer.After(6.0, DeferredChannelStartup)
 end)
 
--- Commands and the addon menu -------------------------------------------------------------------------------------
+-- Window toggle and minimap launcher -----------------------------------------------------------------------------
 
 SLASH_CLEANPVPQUEUE1, SLASH_CLEANPVPQUEUE2 = "/cleanpvp", "/cpq"
-SlashCmdList.CLEANPVPQUEUE = function(message)
-  local command, rest = strtrim(message or ""):match("^(%S*)%s*(.-)$")
-  command = command:lower()
-  if command == "" then
-    ns.Toggle()
-  elseif command == "help" or command == "?" then
-    ns.Print("/cpq opens the window. /cpq all <message> messages every party. /cpq test tries every step alone, /cpq test sync a party sync. "
-      .. "/cpq minimap shows or hides the minimap button.")
-  elseif command == "minimap" then
-    ns.ToggleMinimap()
-  elseif command == "test" then
-    if not ns.test then
-      ns.StartTest(rest:lower())
-    elseif ns.premade then
-      ns.Leave()
-    else
-      ns.StopTest()
-    end
-  elseif command == "all" then
-    if ns.premade and ns.premade.plan then ns.Say(rest) else ns.Print("Your group has no parties to message yet.") end
-  else
-    ns.Print("Unknown command. Type /cpq help for the list.")
-  end
+SlashCmdList.CLEANPVPQUEUE = function()
+  ns.Toggle()
 end
 
--- One launcher for the minimap button and the Addon Compartment: LibDBIcon draws the button and adds the
--- compartment entry through AddonCompartmentFrame, so both share the click and the tooltip, and the toc has no
--- AddonCompartmentFunc keys. Its position lives in the account-wide table, so every character shares it.
 local LDBIcon
 
 local function FillTooltip(tooltip)
   local count = 0
-  for _ in pairs(ns.listings) do count = count + 1 end
+  if ns.directory then
+    for _ in pairs(ns.directory) do count = count + 1 end
+  end
   GameTooltip_SetTitle(tooltip, ns.title)
-  GameTooltip_AddColoredDoubleLine(tooltip, "Groups forming", count, HIGHLIGHT_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
-  if ns.premade then
-    GameTooltip_AddColoredDoubleLine(tooltip, "Your group", (ns.Guide()), HIGHLIGHT_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+  GameTooltip_AddColoredDoubleLine(tooltip, "Ongoing sessions", count, HIGHLIGHT_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+  if ns.session then
+    GameTooltip_AddColoredDoubleLine(tooltip, "Active session", ns.session.id, NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    local num = ns.GetSessionChannelNumber()
+    if num > 0 then
+      GameTooltip_AddColoredDoubleLine(tooltip, "Session chat", ("/%d %s"):format(num, ns.sessionChannel), HIGHLIGHT_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    end
   end
   GameTooltip_AddInstructionLine(tooltip, "Click to open the window.")
 end
@@ -451,17 +791,4 @@ function ns.SetupLauncher()
   })
   LDBIcon:Register(ns.title, object, ns.db.minimap)
   LDBIcon:AddButtonToCompartment(ns.title)
-end
-
--- /cpq minimap flips only the minimap button; the addon menu entry stays as the way back. Hiding says how to undo
--- it, showing needs no line, since the button itself appears.
-function ns.ToggleMinimap()
-  local show = ns.db.minimap.hide
-  ns.db.minimap.hide = not show
-  if show then
-    LDBIcon:Show(ns.title)
-  else
-    LDBIcon:Hide(ns.title)
-    ns.Print("Minimap button hidden. Type /cpq minimap to show it again.")
-  end
 end

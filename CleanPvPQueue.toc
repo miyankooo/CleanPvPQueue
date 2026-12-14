@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: Clean PvP Queue
-## Notes: Premade battlegrounds for the Clean PvP community: list a group, fill a raid, split it into parties and queue them together.
+## Notes: Session-based 2x5 and 3x5 battleground premades with synchronized queueing, dedicated session chat, role and spec tracking, and waiting lists.
 ## Author: miyanko
-## Version: 0.10.0
+## Version: 1.0.0
 ## Category: PvP
 ## IconTexture: 2565243
 ## SavedVariables: CleanPvPQueueDB
@@ -13,6 +13,6 @@ Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
 Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
 
 Core.lua
-Premade.lua
-Test.lua
+Session.lua
+Sync.lua
 Window.lua

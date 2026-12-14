@@ -1,54 +1,59 @@
 local _, ns = ...
 
--- One window with four views. Browse: the community's groups, each with Join, the form to list your own in the button
--- bar, and Party Sync for leaders who bring their own parties. Premade: the current step in the attic, its parties and
--- players in the inset under list headers, and one main button that always does the next thing. Invite: another
--- leader's party sync invite to accept or decline. Join: a player outside the community gets Ask to Join and the
--- Discord.
+-- Blizzard-native window (no custom themes) on the 4 px / 8 px grid (wow-forever-dev/references/design.md):
+-- ButtonFrameTemplate + CollectionsBackgroundTemplate brown panel, PanelTopTabButtonTemplate tabs,
+-- native fonts (GameFontNormal, GameFontHighlight, GameFontDisable, GameFontNormalLarge) and Blizzard color objects only.
+--
+-- Width: PANEL_INSET_LEFT_OFFSET (4) + INSET_W (904) - PANEL_INSET_RIGHT_OFFSET (-6) = 914.
+--   3x5 mode: 3 columns of 296 with two 8 px gaps (3 * 296 + 16 = 904), vertical divider centered in each gap.
+--   2x5 mode: 2 columns of 448 with one 8 px gap (2 * 448 + 8 = 904), vertical divider centered in the gap.
+-- Height: ATTIC_H (60) + INSET_H (472) + BAR_H (44) = 576.
 
 local GAP, PADDING, ROW, GUTTER = 8, 16, 24, 24
 local BAR_BORDER = 4
-local BAR_H = BAR_BORDER + GAP + ROW + GAP
--- The content's padded edges: PANEL_INSET_LEFT_OFFSET 4 plus PADDING, PANEL_INSET_RIGHT_OFFSET -6 less PADDING.
-local LEFT, RIGHT = 20, -22
--- The attic's middle, between the 24 px title bar (PANEL_INSET_TOP_OFFSET) and the inset's top at 60
--- (PANEL_INSET_ATTIC_OFFSET, Mainline/SharedUIPanelTemplates.lua:8-9). Its two help lines sit a gap either side.
-local ATTIC_H, ATTIC_MIDDLE, TITLE_LEFT = 60, -42, 58
-local CONTENT_W = 768
-local ITEM_H = 40 -- a listed group: its first line 6 from the top, its detail line 4 under it, 6 from the bottom
--- Three whole parties without scrolling: 4 from the top, 3 headers of 26 and 15 rows of 24, 3 apart, onto the grid.
-local LIST_H = 496
-local WIDTH = CONTENT_W + 42 -- the inset's sides 4 and 6, and its padding
-local HEIGHT = ATTIC_H + PADDING + LIST_H + PADDING + BAR_H
-local DROPDOWN_W, SIZE_W, BUTTON_W, ROW_BUTTON_W, BOX_W = 160, 96, 128, 96, 160
-local BAR_MIDDLE = BAR_BORDER + GAP + ROW / 2 -- the button bar's centre line
-local NOTE_MAX = 40
--- A message's bytes: it travels after "A", the host's name and two tabs in a 255 byte addon message, and is posted after
--- the sender's name in a 255 byte chat line.
-local SAY_MAX = 200
-local BACKGROUND_CORNERS = { "BGCornerTopLeft", "BGCornerTopRight", "BGCornerBottomLeft", "BGCornerBottomRight" }
+local BAR_H = BAR_BORDER + GAP + ROW + GAP -- 44
+local BAR_MIDDLE = BAR_BORDER + GAP + ROW / 2 -- 24
+local LEFT_EDGE, RIGHT_EDGE = 20, -22 -- inset sides 4/-6 plus 16 padding
+local ATTIC_H = 60 -- PANEL_INSET_ATTIC_OFFSET (Mainline/SharedUIPanelTemplates.lua:8-9)
+local INSET_W = 904
+local INSET_H = 472
+local WIDTH = 4 + INSET_W + 6 -- 914
+local HEIGHT = ATTIC_H + INSET_H + BAR_H -- 576
+local CONTENT_W = INSET_W - 2 * PADDING -- 872
 
+local COL_W_3 = 296 -- 3 * 296 + 2 * 8 = 904
+local COL_W_2 = 448 -- 2 * 448 + 1 * 8 = 904
+local PARTY_TOP = -76
+local PARTY_H = 196
+local HEADER_H = 26
+local PLAYER_H = 24
+local PLAYER_GAP = 3 -- Blizzard Statistics list native spacing (design.md Lists)
+local SESSION_ROW_H = 44
+local ROW_SPACING = 3
+
+local DIALOG_W, DIALOG_SIDE, DIALOG_TOP = 480, 24, 40
 local IS_MAC = IsMacClient()
 local isCopyModifierDown = IS_MAC and IsMetaKeyDown or IsControlKeyDown
 local COPY_KEY = IS_MAC and CMD_KEY_TEXT or CTRL_KEY_TEXT
-local DIALOG_W, DIALOG_SIDE, DIALOG_TOP = 480, 24, 40
-local CLOSE_DELAY = 0.2 -- long enough for the client to finish the copy before the box goes away
+local BACKGROUND_CORNERS = { "BGCornerTopLeft", "BGCornerTopRight", "BGCornerBottomLeft", "BGCornerBottomRight" }
+local LEADER_CROWN = " " .. CreateAtlasMarkup("groupfinder-icon-leader", 14, 9, 0, 0)
+local OK_MARK = CreateAtlasMarkup("common-icon-checkmark", 12, 12)
+local BAD_MARK = CreateAtlasMarkup("UI-LFG-DeclineMark", 12, 12)
+local READY_MARKS = { r = "UI-LFG-ReadyMark", n = "UI-LFG-DeclineMark", w = "UI-LFG-PendingMark" }
 
-local window, scroll, empty, heading, body, join, copy
-local bar = {} -- bg, size, needs, note, leave, say, extra, main
-local rows = {} -- this layout's rows: { kind = "header", "entry", "item", "add" or "note", ... }
-local action, extra -- what the main button and the one left of it do now
+local window, atticStatus, tab1, tab2, activeTab
+local sessionsPane, activePane
+local copyDialog
 
--- Components ------------------------------------------------------------------------------------------------------
+-- Helpers --------------------------------------------------------------------------------------------------------
 
 local function CreateText(parent, fontObject, layer)
-  local text = parent:CreateFontString(nil, layer or "ARTWORK")
-  text:SetFontObject(fontObject or GameFontHighlight)
-  text:SetJustifyH("LEFT")
-  return text
+  local fs = parent:CreateFontString(nil, layer or "ARTWORK")
+  fs:SetFontObject(fontObject or GameFontHighlight)
+  fs:SetJustifyH("LEFT")
+  return fs
 end
 
--- A tooltip on a frame whose template may set OnEnter and OnLeave: hooked, so the template keeps its own.
 local function HookTooltip(frame, fill, anchor)
   frame:HookScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, anchor or "ANCHOR_RIGHT")
@@ -58,82 +63,31 @@ local function HookTooltip(frame, fill, anchor)
   frame:HookScript("OnLeave", GameTooltip_Hide)
 end
 
-local function RestorePosition(frame, position)
-  frame:ClearAllPoints()
-  if position and position.point then
-    frame:SetPoint(position.point, UIParent, position.relPoint or position.point, position.x or 0, position.y or 0)
-  else
-    frame:SetPoint("CENTER")
-  end
+local function CreateButton(parent, label, width, height)
+  local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+  b:SetText(label or "")
+  b:SetSize(width or 128, height or ROW)
+  b:SetMotionScriptsWhileDisabled(true)
+  return b
 end
 
--- Toplevel, clamped, dragged with the left button, closed by Escape through UISpecialFrames, never UIPanelWindows.
-local function MakeMovable(frame, name, strata, position)
-  frame:SetFrameStrata(strata)
-  frame:SetToplevel(true)
-  frame:SetClampedToScreen(true)
-  frame:SetMovable(true)
-  frame:EnableMouse(true)
-  frame:RegisterForDrag("LeftButton")
-  frame:SetScript("OnDragStart", frame.StartMoving)
-  frame:SetScript("OnDragStop", function(self)
-    self:StopMovingOrSizing()
-    local point, _, relPoint, x, y = self:GetPoint(1)
-    position.point, position.relPoint, position.x, position.y = point, relPoint, x, y
-  end)
-  RestorePosition(frame, position)
-  frame:Hide()
-  tinsert(UISpecialFrames, name)
-end
-
--- A tool window on ButtonFrameTemplate with the wardrobe's brown panel over the inset. The close button hides it
--- through onCloseCallback, so it also works in combat, where HideUIPanel refuses insecure callers.
-local function CreateWindow(name, title, icon, width, height, position)
-  local frame = CreateFrame("Frame", name, UIParent, "ButtonFrameTemplate")
-  frame:SetSize(width, height)
-  FrameTemplate_SetButtonBarHeight(frame, BAR_H)
-  frame.Inset.Bg:Hide()
-  frame.Inset.NineSlice:Hide()
-  local background = CreateFrame("Frame", nil, frame, "CollectionsBackgroundTemplate")
-  background:ClearAllPoints()
-  background:SetAllPoints(frame.Inset)
-  for _, corner in ipairs(BACKGROUND_CORNERS) do background[corner]:Hide() end
-  frame:SetTitle(title)
-  frame:SetPortraitToAsset(icon)
-  frame.onCloseCallback = function()
-    frame:Hide()
-    return false
-  end
-  MakeMovable(frame, name, "HIGH", position)
-  return frame
-end
-
-local function CreateButton(parent, label, width)
-  local button = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-  button:SetText(label)
-  button:SetSize(width, ROW)
-  return button
-end
-
--- Blizzard's menu dropdown. Its frame sits on the column edge, its art hanging 8 past each side.
 local function CreateDropdown(parent, width)
-  local dropdown = CreateFrame("DropdownButton", nil, parent, "WowStyle1DropdownTemplate")
-  dropdown:SetWidth(width)
-  return dropdown
+  local dd = CreateFrame("DropdownButton", nil, parent, "WowStyle1DropdownTemplate")
+  dd:SetWidth(width or 160)
+  return dd
 end
 
--- InputBoxTemplate draws its left cap 5 outside the box (InputBoxTemplates.xml:49), so the caller indents it by 5.
 local function CreateEditBox(parent, width)
   local box = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
-  box:SetSize(width, 20)
+  box:SetSize(width or 160, 20) -- native InputBoxTemplate height (InputBoxTemplates.xml:47)
   box:SetAutoFocus(false)
   box:SetFontObject(GameFontHighlight)
   return box
 end
 
--- InputBoxInstructionsTemplate: the same box with Blizzard's grey hint, moved to the muted font.
-local function CreateHintBox(parent, hint)
+local function CreateHintBox(parent, hint, width)
   local box = CreateFrame("EditBox", nil, parent, "InputBoxInstructionsTemplate")
+  if width then box:SetWidth(width) end
   box:SetHeight(20)
   box:SetAutoFocus(false)
   box:SetFontObject(GameFontHighlight)
@@ -142,14 +96,25 @@ local function CreateHintBox(parent, hint)
   box.Instructions:SetTextColor(r, g, b)
   box.Instructions:ClearAllPoints()
   box.Instructions:SetAllPoints()
-  box.Instructions:SetText(hint)
+  box.Instructions:SetText(hint or "")
   return box
 end
 
--- Rows ------------------------------------------------------------------------------------------------------------
+local function CreateHorizontalDivider(parent)
+  local tex = parent:CreateTexture(nil, "ARTWORK")
+  tex:SetAtlas("Options_HorizontalDivider", TextureKitConstants.IgnoreAtlasSize)
+  tex:SetHeight(2)
+  return tex
+end
 
--- The rounded line Blizzard's lists draw behind a hovered entry (StatisticsEntryTemplate's atlases), stretched to the
--- row: 6 wide at each end, the right one mirrored, the middle between, white at 0.10 alpha on hover.
+local function CreateVerticalDivider(parent)
+  local tex = parent:CreateTexture(nil, "ARTWORK")
+  tex:SetAtlas("Options_HorizontalDivider", TextureKitConstants.UseAtlasSize)
+  SetClampedTextureRotation(tex, 90)
+  tex:SetWidth(2)
+  return tex
+end
+
 local function CreateHoverLine(row)
   local line = CreateFrame("Frame", nil, row)
   line:SetAllPoints()
@@ -165,722 +130,1597 @@ local function CreateHoverLine(row)
   right:SetWidth(6)
   right:SetPoint("TOPRIGHT")
   right:SetPoint("BOTTOMRIGHT")
-  local middle = line:CreateTexture(nil, "BACKGROUND")
-  middle:SetAtlas("charactercreate-customize-dropdown-linemouseover-middle")
-  middle:SetPoint("TOPLEFT", left, "TOPRIGHT")
-  middle:SetPoint("BOTTOMRIGHT", right, "BOTTOMLEFT")
+  local mid = line:CreateTexture(nil, "BACKGROUND")
+  mid:SetAtlas("charactercreate-customize-dropdown-linemouseover-middle")
+  mid:SetPoint("TOPLEFT", left, "TOPRIGHT")
+  mid:SetPoint("BOTTOMRIGHT", right, "BOTTOMLEFT")
   return line
 end
 
-local ShowCheckPvP
-
--- The list lays out as Blizzard's Statistics list does (Blizzard_Statistics/Camelot/StatisticsFrame.xml): rows 3
--- apart, the first 4 below the top, headers 26 tall across the width on the dark list bar, and everything under a
--- header 20 in. These are that list's metrics, off the grid as design.md's Lists allows.
-local SPACING, TOP, INDENT, HEADER_H, ENTRY_H, ICON = 3, 4, 20, 26, 24, 16
-local pools, used = { header = {}, entry = {}, item = {}, add = {}, note = {} }, {}
-
-local function ClassIcon(class)
-  return class and ("classicon-" .. class:lower()) or nil
-end
-
--- A row's button: its label, state and action come from the row's data on every layout.
-local function CreateRowButton(row)
-  local button = CreateButton(row, "", ROW_BUTTON_W)
-  button:SetPoint("RIGHT")
-  button:SetMotionScriptsWhileDisabled(true)
-  button:SetScript("OnClick", function(self) self.spec.run(self.spec.data) end)
-  HookTooltip(button, function(tooltip, self)
-    GameTooltip_SetTitle(tooltip, self.spec.label)
-    GameTooltip_AddNormalLine(tooltip, self.spec.tip)
-    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, self.spec.reason) end
+local function MakeMovable(frame, name, strata, position)
+  frame:SetFrameStrata(strata)
+  frame:SetToplevel(true)
+  frame:SetClampedToScreen(true)
+  frame:SetMovable(true)
+  frame:EnableMouse(true)
+  frame:RegisterForDrag("LeftButton")
+  frame:SetScript("OnDragStart", frame.StartMoving)
+  frame:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    local point, _, relPoint, x, y = self:GetPoint(1)
+    if position then
+      position.point, position.relPoint, position.x, position.y = point, relPoint, x, y
+    end
   end)
-  return button
-end
-
-local function SetRowButton(button, spec)
-  button.spec = spec
-  button:SetShown(spec ~= nil)
-  if spec then
-    button:SetText(spec.label)
-    button:SetEnabled(spec.enabled)
-  end
-end
-
--- A player's row is a button for their Check PvP link, with the rounded hover line.
-local function MakePlayerRow(row)
-  row.line = CreateHoverLine(row)
-  row:SetScript("OnClick", function(self)
-    if self.player then ShowCheckPvP(self.player) end
-  end)
-  row:SetScript("OnEnter", function(self)
-    self.line:SetAlpha(0.10)
-    if not self.player then return end
-    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-    GameTooltip_SetTitle(GameTooltip, ns.Display(self.player))
-    if self.facts then GameTooltip_AddNormalLine(GameTooltip, self.facts) end
-    GameTooltip_AddInstructionLine(GameTooltip, "Click to copy their Check PvP link.")
-    GameTooltip:Show()
-  end)
-  row:SetScript("OnLeave", function(self)
-    self.line:SetAlpha(0)
-    GameTooltip_Hide()
-  end)
-end
-
-local CREATE = {
-  -- The Statistics header (StatisticsHeaderTemplate, StatisticsHeaderMixin): the dark list bar, lit in ADD at 0.3 on
-  -- hover, its name in gold 10 in and pressed 1 down-right on mouse down, the plus or minus 8 from the right and 1 down,
-  -- and a muted count or state before it. A click collapses or opens what is under it.
-  header = function()
-    local row = CreateFrame("Button", nil, scroll.content)
-    row:SetHeight(HEADER_H)
-    local background = row:CreateTexture(nil, "BACKGROUND")
-    background:SetAtlas("common-button-list-collapseExpand")
-    background:SetAllPoints()
-    local highlight = row:CreateTexture(nil, "HIGHLIGHT")
-    highlight:SetAtlas("common-button-list-collapseExpand")
-    highlight:SetAllPoints()
-    highlight:SetBlendMode("ADD")
-    highlight:SetAlpha(0.3)
-    row.state = row:CreateTexture(nil, "BORDER")
-    row.state:SetPoint("RIGHT", -8, -1)
-    row.name = CreateText(row, GameFontNormal)
-    row.name:SetPoint("LEFT", 10, 0)
-    row.right = CreateText(row, GameFontDisable)
-    row.right:SetPoint("RIGHT", row.state, "LEFT", -GAP, 1)
-    row.right:SetJustifyH("RIGHT")
-    row:SetScript("OnMouseDown", function(self) self.name:AdjustPointsOffset(1, -1) end)
-    row:SetScript("OnMouseUp", function(self) self.name:AdjustPointsOffset(-1, 1) end)
-    row:SetScript("OnClick", function(self)
-      ns.db.collapsed[self.key] = not ns.db.collapsed[self.key] or nil
-      ns.UpdateWindow()
-    end)
-    return row
-  end,
-  -- A player: a 16 px class icon or ready check mark 2 in, the name 4 after it, a muted state in the column left of
-  -- the row button, and the button.
-  entry = function()
-    local row = CreateFrame("Button", nil, scroll.content)
-    row:SetHeight(ENTRY_H)
-    MakePlayerRow(row)
-    row.icon = row:CreateTexture(nil, "ARTWORK")
-    row.icon:SetSize(ICON, ICON)
-    row.icon:SetPoint("LEFT", 2, 0)
-    row.button = CreateRowButton(row)
-    row.right = CreateText(row, GameFontDisable)
-    row.right:SetPoint("RIGHT", -(ROW_BUTTON_W + GAP), 0)
-    row.right:SetJustifyH("RIGHT")
-    row.name = CreateText(row)
-    row.name:SetPoint("LEFT", row.icon, "RIGHT", 4, 0)
-    row.name:SetPoint("RIGHT", row.right, "LEFT", -GAP, 0)
-    row.name:SetWordWrap(false)
-    return row
-  end,
-  -- A listed group: the battleground in gold and its leader in white, a muted detail line 4 under them.
-  item = function()
-    local row = CreateFrame("Button", nil, scroll.content)
-    row:SetHeight(ITEM_H)
-    MakePlayerRow(row)
-    row.button = CreateRowButton(row)
-    local right = -(ROW_BUTTON_W + GAP)
-    row.right = CreateText(row)
-    row.right:SetPoint("TOPRIGHT", right, -6)
-    row.title = CreateText(row, GameFontNormal)
-    row.title:SetPoint("TOPLEFT", 2, -6)
-    row.title:SetPoint("TOPRIGHT", row.right, "TOPLEFT", -GAP, 0)
-    row.title:SetWordWrap(false)
-    row.detail = CreateText(row, GameFontDisable)
-    row.detail:SetPoint("TOPLEFT", 2, -22) -- 6, the 12 px first line and the tight 4
-    row.detail:SetPoint("TOPRIGHT", right, -22)
-    row.detail:SetWordWrap(false)
-    return row
-  end,
-  -- The editable list's add row: a hint box, indented 5 for its cap, and Add in the button column.
-  add = function()
-    local row = CreateFrame("Frame", nil, scroll.content)
-    row:SetHeight(ENTRY_H)
-    local add = CreateButton(row, ADD, ROW_BUTTON_W)
-    add:SetPoint("RIGHT")
-    add:SetMotionScriptsWhileDisabled(true)
-    add:Disable()
-    local box = CreateHintBox(row, "Party leader's name")
-    box:SetPoint("LEFT", 5, 0)
-    box:SetPoint("RIGHT", add, "LEFT", -GAP, 0)
-    box:HookScript("OnTextChanged", function(self) add:SetEnabled(strtrim(self:GetText()) ~= "") end)
-    local function Submit()
-      ns.AddLeader(box:GetText())
-      box:SetText("")
-      box:ClearFocus()
-    end
-    add:SetScript("OnClick", Submit)
-    box:SetScript("OnEnterPressed", Submit)
-    HookTooltip(add, function(tooltip, self)
-      GameTooltip_SetTitle(tooltip, "Add Party Leader")
-      GameTooltip_AddNormalLine(tooltip, "Invites them to queue their party together with yours. They accept in "
-        .. "their window and need " .. ns.title .. ". Their party stays as it is.")
-      if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, "Type a party leader's name first.") end
-    end)
-    return row
-  end,
-  note = function()
-    local row = CreateFrame("Frame", nil, scroll.content)
-    row:SetHeight(ENTRY_H)
-    row.text = CreateText(row, GameFontDisable)
-    row.text:SetPoint("LEFT", 2, 0)
-    row.text:SetPoint("RIGHT")
-    row.text:SetWordWrap(false)
-    return row
-  end,
-}
-
-local FILL = {
-  header = function(row, data)
-    row.key = data.key
-    row.name:SetText(data.title)
-    row.right:SetText(data.right or "")
-    row.state:SetAtlas(ns.db.collapsed[data.key] and "common-button-list-plus" or "common-button-list-minus",
-      TextureKitConstants.UseAtlasSize)
-  end,
-  entry = function(row, data)
-    row.player, row.facts = data.player, data.facts
-    row.icon:SetShown(data.icon ~= nil)
-    if data.icon then row.icon:SetAtlas(data.icon) end
-    row.name:SetText(data.text)
-    row.right:SetText(data.right or "")
-    SetRowButton(row.button, data.button)
-  end,
-  item = function(row, data)
-    row.player = data.player
-    row.title:SetText(data.title)
-    row.right:SetText(data.right)
-    row.detail:SetText(data.detail)
-    SetRowButton(row.button, data.button)
-  end,
-  add = function() end,
-  note = function(row, data) row.text:SetText(data.text) end,
-}
-
-local HEIGHTS = { header = HEADER_H, entry = ENTRY_H, item = ITEM_H, add = ENTRY_H, note = ENTRY_H }
-
--- A header's key keeps its collapsed state when its title changes, as a party's does with its leader.
-local function Header(title, right, key)
-  rows[#rows + 1] = { kind = "header", title = title, right = right, key = key or title }
-end
-
-local function Note(text)
-  rows[#rows + 1] = { kind = "note", text = text }
-end
-
--- A player's entry: class coloured with their class icon, or grey when they are missing. A leader gets the Group
--- Finder's crown after the name, as its member list shows one (Blizzard_GroupFinder/Mainline/LFGList.lua:4502-4508).
-local LEADER = " " .. CreateAtlasMarkup("groupfinder-icon-leader", 14, 9, 0, 0)
-local function Entry(player, class, right, button, icon, facts, missing, leads)
-  local text = ns.Display(player)
-  text = missing and GRAY_FONT_COLOR:WrapTextInColorCode(text) or ns.ClassColored(class, text)
-  rows[#rows + 1] = { kind = "entry", player = player, right = right, button = button, facts = facts,
-    icon = icon or not missing and ClassIcon(class) or nil, text = leads and text .. LEADER or text }
-end
-
--- The test's made-up players, each with the button that brings them in.
-local function TestRows()
-  local players = ns.TestPlayers and ns.TestPlayers()
-  if not players then return end
-  Header("Test Players", #players)
-  for _, player in ipairs(players) do
-    Entry(player.name, player.class, player.note, player.button, nil, nil, nil, player.leads)
-  end
-end
-
-local function ShowRows()
-  for kind in pairs(pools) do used[kind] = 0 end
-  local y, collapsed = -TOP, false
-  for _, data in ipairs(rows) do
-    local kind = data.kind
-    if kind == "header" then collapsed = ns.db.collapsed[data.key] end
-    if kind == "header" or not collapsed then
-      used[kind] = used[kind] + 1
-      local row = pools[kind][used[kind]]
-      if not row then
-        row = CREATE[kind]()
-        pools[kind][used[kind]] = row
-      end
-      row:ClearAllPoints()
-      row:SetPoint("TOPLEFT", kind == "header" and 0 or INDENT, y)
-      row:SetPoint("TOPRIGHT", 0, y)
-      FILL[kind](row, data)
-      row:Show()
-      y = y - HEIGHTS[kind] - SPACING
-    end
-  end
-  for kind, pool in pairs(pools) do
-    for i = used[kind] + 1, #pool do pool[i]:Hide() end
-  end
-  scroll.content:SetHeight(math.max(1, -y))
-end
-
-local function Detail(listing)
-  local text = ("%d of %d players."):format(listing.count, listing.size)
-  local needs = ns.NeedText(listing.needs)
-  if needs ~= "" then text = text .. " Needs " .. needs .. "." end
-  return listing.note == "" and text or (text .. " " .. listing.note)
-end
-
-local function ByName(a, b)
-  return a.name < b.name
-end
-
--- Join requests, for members who can invite: sorted by name, above the groups.
-local function RequestRows()
-  local names = {}
-  for name in pairs(ns.requests) do names[#names + 1] = name end
-  if #names == 0 then return end
-  table.sort(names)
-  Header("Join Requests", #names)
-  for _, name in ipairs(names) do
-    local request = ns.requests[name]
-    Entry(name, request.class, ("%s %d"):format(LEVEL, request.level), {
-      label = request.invited and "Invited" or "Invite", run = ns.SendInvite, data = name,
-      enabled = not request.invited and ns.HasTicket(),
-      reason = request.invited and "The invite was whispered."
-        or "Create an invite link in the community's Invite Members window first.",
-      tip = "Whispers them the community's invite link.",
-    })
-  end
-end
-
-local function BrowseRows()
-  RequestRows()
-  local listings = {}
-  for _, listing in pairs(ns.listings) do listings[#listings + 1] = listing end
-  table.sort(listings, ByName)
-  Header("Groups Forming", #listings > 0 and #listings or nil)
-  if #listings == 0 then
-    Note(ns.channel and "No groups yet. List yours below to start one." or ("Connecting to the %s community."):format(ns.COMMUNITY))
-  end
-  for _, listing in ipairs(listings) do
-    rows[#rows + 1] = { kind = "item", player = listing.name, title = listing.bg, right = ns.LeaderName(listing),
-      detail = Detail(listing), button = {
-        label = "Join", run = ns.Follow, data = listing, enabled = listing.count < listing.size,
-        reason = "The group is full.", tip = "Asks the leader for an invite. This window then guides you.",
-      } }
-  end
-  if not ns.channel then return end
-  local members, _, leader = ns.Roster()
-  if ns.group.InGroup() then
-    Header(ns.group.InRaid() and "Your Raid" or "Your Party", #members)
-    for _, member in ipairs(members) do
-      Entry(member.name, member.class, member.name == leader and "Group leader" or nil, nil, nil,
-        ns.PlayerFacts(member.name, member.level), nil, member.name == leader)
-    end
-  end
-  Header("Party Sync")
-  Note("Already lead a party? Add the other party leaders, and your parties queue together.")
-  rows[#rows + 1] = { kind = "add" }
-  TestRows()
-end
-
-local function PremadeRows(step)
-  local premade = ns.premade
-  if premade.plan then
-    for k, party in ipairs(premade.plan) do
-      Header(("Party %d: %s"):format(k, ns.Display(party[1])), ns.PartyStatus(k), "Party " .. k)
-      for i = 1, #party do
-        local name, class, mark, note, present = ns.PartyMember(k, i)
-        Entry(name, class, note, nil, mark, ns.PlayerFacts(name), not present, i == 1)
-      end
-    end
-    local invited = premade.session and premade.id == ns.me and ns.Invited() or {}
-    if #invited > 0 or ns.CanAddLeader() then
-      Header("Invite a Party")
-      for _, name in ipairs(invited) do Entry(name, nil, "Invited, waiting") end
-      if ns.CanAddLeader() then rows[#rows + 1] = { kind = "add" } end
-    end
-    return TestRows()
-  end
-  if step == "wait" then return end
-  local applicants = premade.id == ns.me and step == "fill" and ns.Applicants() or {}
-  if #applicants > 0 then
-    Header("Asking to Join", #applicants)
-    for _, name in ipairs(applicants) do
-      Entry(name, premade.applicants[name], nil, {
-        label = "Invite", run = ns.Invite, data = name, enabled = true, tip = "Invites this player into your group.",
-      })
-    end
-  end
-  local members, _, leader = ns.Roster()
-  Header(step == "lead" and "Raid" or "Group", ("%d/%d"):format(#members, premade.size))
-  for _, member in ipairs(members) do
-    Entry(member.name, member.class, member.name == leader and "Group leader"
-      or premade.leaders[member.name] and "Will lead a party" or nil, nil, nil, ns.PlayerFacts(member.name, member.level),
-      nil, member.name == leader)
-  end
-end
-
--- Views -----------------------------------------------------------------------------------------------------------
-
-local function ListAction()
-  return {
-    label = LIST_GROUP, run = ns.Host, enabled = ns.form.bg ~= nil and ns.IsReady(),
-    reason = not ns.channel and "Connecting to the community." or not ns.IsReady() and "Chat is restricted here."
-      or "Pick a battleground first.",
-    tip = "Posts your group to the " .. ns.COMMUNITY .. " community. This window then guides you step by step.",
-  }
-end
-
--- The bar holds the listing form while browsing. The host keeps needs and note while the group fills, and every
--- player gets the message box once the parties queue.
-local function LayoutBar(mode, editing, talking)
-  bar.say:SetShown(talking)
-  bar.say:SetEnabled(talking and ns.IsReady())
-  bar.extra:SetShown(extra ~= nil)
-  if extra then
-    bar.extra:SetText(extra.label)
-    bar.extra:SetEnabled(extra.enabled)
-  end
-  bar.say:SetPoint("RIGHT", extra and bar.extra or bar.main, "LEFT", -GAP, 0)
-  bar.bg:SetShown(mode == "browse")
-  bar.size:SetShown(mode == "browse")
-  bar.leave:SetShown(mode == "premade" or mode == "invite")
-  bar.needs:SetShown(mode == "browse" or editing)
-  bar.note:SetShown(mode == "browse" or editing)
-  bar.needs:ClearAllPoints()
-  if mode == "browse" then
-    bar.needs:SetPoint("LEFT", bar.size, "RIGHT", GAP, 0)
+  frame:ClearAllPoints()
+  if position and position.point then
+    frame:SetPoint(position.point, UIParent, position.relPoint or position.point, position.x or 0, position.y or 0)
   else
-    bar.needs:SetPoint("LEFT", bar.leave, "RIGHT", GAP, 0)
+    frame:SetPoint("CENTER")
   end
+  frame:Hide()
+  tinsert(UISpecialFrames, name)
 end
 
-function ns.UpdateWindow()
-  wipe(rows)
-  local premade, title, text, mode, editing, talking = ns.premade, nil, nil, "browse", false, false
-  window:SetTitle(ns.test and (ns.title .. ": Test Mode") or ns.title)
-  if ns.member == false and not ns.test then
-    title, mode, extra = "Join the " .. ns.COMMUNITY .. " community", "join", nil
-    text = ns.db.asked and "Request sent. An officer whispers you an invite when they're online."
-      or "Press Ask to Join to get an invite."
-    action = {
-      label = "Ask to Join", run = ns.AskToJoin, enabled = ns.CanAskAgain(),
-      reason = "Request sent. You can ask again in a minute.",
-      tip = "Asks the community's officers for an invite. It repeats at every login until you are in.",
-    }
-  elseif ns.invite and not premade then
-    title, text, mode, extra = "Party Sync Invite", ("%s invites your party to queue together."):format(ns.Display(ns.invite)),
-      "invite", nil
-    action = {
-      label = ACCEPT, run = ns.AcceptSync, enabled = true,
-      tip = "Joins their party sync. Your party stays as it is, and you queue together on the countdown.",
-    }
-    Header(ns.Display(ns.invite))
-    Note("Accept to queue your party together with theirs. Only party leaders need the addon.")
-  elseif premade then
-    local step = ns.Step()
-    title, text, action, extra = ns.Guide()
-    mode, editing, talking = "premade", step == "fill" and premade.id == ns.me, step == "queue" and not premade.inBattle
-    PremadeRows(step)
-  else
-    title, text, action, extra = "Premade battlegrounds", "Join a group, or pick a battleground and size and press List Group.",
-      ListAction(), nil
-    BrowseRows()
-  end
-  heading:SetText(title)
-  body:SetText(text)
-  ShowRows()
-  join:SetShown(mode == "join")
-  empty:SetShown(mode == "premade" and #rows == 0)
-  empty:SetText("Waiting for the invite.")
-  LayoutBar(mode, editing, talking)
-  if mode == "invite" then
-    bar.leave:SetText(DECLINE)
-  elseif premade then
-    bar.leave:SetText(ns.test and "End Test" or premade.session and premade.id == ns.me and "End Sync"
-      or premade.id == ns.me and "Delist" or ns.Step() == "wait" and CANCEL or LEAVE)
-  end
-  bar.main:SetShown(action ~= nil)
-  if action then
-    bar.main:SetText(action.label)
-    bar.main:SetEnabled(action.enabled)
-  end
-end
+-- Copy Dialog (Check PvP or Session ID) --------------------------------------------------------------------------
 
--- A listed group's change goes out at once; otherwise it waits for List Group.
-local function FormChanged()
-  if ns.mine then ns.List() else ns.UpdateWindow() end
-end
-
-local function IsNeeded(token)
-  return ns.form.needs[token] == true
-end
-
-local function ToggleNeed(token)
-  ns.form.needs[token] = not ns.form.needs[token] or nil
-  FormChanged()
-end
-
--- Check PvP -------------------------------------------------------------------------------------------------------
-
--- Blizzard's dialog chrome around one link to copy: the player's name as its subject line, the link fully selected,
--- and the copy key closing it. The link reverts any edit, so it always holds the whole address. CopyToClipboard is
--- restricted, so the copy is the player's own keypress.
-local function BuildCopy()
-  local dialog = CreateFrame("Frame", "CleanPvPQueueCopy", UIParent)
+local function BuildCopyDialog()
+  local dialog = CreateFrame("Frame", "CleanPvPQueueCopyDialog", UIParent)
   CreateFrame("Frame", nil, dialog, "DialogBorderTemplate")
   local header = CreateFrame("Frame", nil, dialog, "DialogHeaderTemplate")
-  header:Setup("Check PvP")
-  -- UIPanelCloseButton 2 in from the corner (Blizzard_Channels/Mainline/CreateChannelPopup.xml:73-75), hiding the
-  -- dialog itself, since HideUIPanel refuses insecure callers in combat.
+  dialog.header = header
+  -- UIPanelCloseButton 2 in from corner (Blizzard_Channels/Mainline/CreateChannelPopup.xml:73-75).
   local close = CreateFrame("Button", nil, dialog, "UIPanelCloseButton")
   close:SetPoint("TOPRIGHT", -2, -2)
   close:SetScript("OnClick", function() dialog:Hide() end)
-  dialog.name = CreateText(dialog, GameFontNormalLarge)
-  dialog.name:SetPoint("TOPLEFT", DIALOG_SIDE, -DIALOG_TOP)
-  dialog.name:SetPoint("TOPRIGHT", -DIALOG_SIDE, -DIALOG_TOP)
+
+  dialog.subject = CreateText(dialog, GameFontNormalLarge)
+  dialog.subject:SetPoint("TOPLEFT", DIALOG_SIDE, -DIALOG_TOP)
+  dialog.subject:SetPoint("TOPRIGHT", -DIALOG_SIDE, -DIALOG_TOP)
+
   local box = CreateEditBox(dialog, DIALOG_W - 2 * DIALOG_SIDE - 5)
-  box:SetPoint("TOPLEFT", DIALOG_SIDE + 5, -(DIALOG_TOP + 16 + GAP)) -- 5 for the box's left cap, under the 16 px name
+  box:SetPoint("TOPLEFT", DIALOG_SIDE + 5, -(DIALOG_TOP + 16 + GAP)) -- 5 px left cap
   box:SetScript("OnEscapePressed", function() dialog:Hide() end)
   box:SetScript("OnMouseUp", EditBox_HighlightText)
   box:SetScript("OnTextChanged", function(self, userInput)
-    if userInput and self:GetText() ~= dialog.url then
-      self:SetText(dialog.url)
+    if userInput and dialog.value and self:GetText() ~= dialog.value then
+      self:SetText(dialog.value)
       self:HighlightText()
     end
   end)
   box:SetScript("OnKeyDown", function(self, key)
     if key ~= "C" or not isCopyModifierDown() then return end
     self:HighlightText()
-    C_Timer.After(CLOSE_DELAY, function()
+    C_Timer.After(0.2, function()
       dialog:Hide()
-      UIErrorsFrame:AddMessage("Check PvP link copied.", GREEN_FONT_COLOR:GetRGBA())
+      UIErrorsFrame:AddMessage(dialog.copiedMsg or "Copied.", GREEN_FONT_COLOR:GetRGBA())
     end)
   end)
   dialog.box = box
-  local hint = CreateText(dialog, GameFontDisable)
-  hint:SetPoint("TOPLEFT", box, "BOTTOMLEFT", -5, -4)
-  hint:SetText(("Press %s-C to copy and close."):format(COPY_KEY))
-  -- 40 top, the name, a gap, the box, the tight 4, the hint and 24 bottom, rounded up to the grid.
-  dialog:SetSize(DIALOG_W, math.ceil((DIALOG_TOP + 16 + GAP + 20 + 4 + 12 + DIALOG_SIDE) / 8) * 8)
-  MakeMovable(dialog, "CleanPvPQueueCopy", "DIALOG", { point = "CENTER", y = 140 })
+
+  dialog.hint = CreateText(dialog, GameFontDisable)
+  dialog.hint:SetPoint("TOPLEFT", box, "BOTTOMLEFT", -5, -4)
+  dialog.hint:SetPoint("TOPRIGHT", -DIALOG_SIDE, 0)
+
+  dialog:SetSize(DIALOG_W, math.ceil((DIALOG_TOP + 16 + GAP + 20 + 4 + 16 + DIALOG_SIDE) / 8) * 8)
+  MakeMovable(dialog, "CleanPvPQueueCopyDialog", "DIALOG", { point = "CENTER", y = 120 })
   return dialog
 end
 
-ShowCheckPvP = function(name)
+local function ShowCopyDialog(title, subject, value, hint, copiedMsg)
+  copyDialog = copyDialog or BuildCopyDialog()
+  copyDialog.header:Setup(title)
+  copyDialog.subject:SetText(subject)
+  copyDialog.value = value
+  copyDialog.copiedMsg = copiedMsg
+  copyDialog.box:SetText(value)
+  copyDialog.hint:SetText(hint or ("Press %s-C to copy and close."):format(COPY_KEY))
+  copyDialog:Show()
+  copyDialog.box:SetFocus()
+  copyDialog.box:HighlightText()
+end
+
+local function ShowCheckPvP(name)
   local url = ns.CheckPvPLink(name)
   if not url then return UIErrorsFrame:AddExternalErrorMessage("This player has no Check PvP page.") end
-  copy = copy or BuildCopy()
-  copy.url = url
-  copy.name:SetText(ns.Display(name))
-  copy.box:SetText(url)
-  copy:Show()
-  copy.box:SetFocus()
-  copy.box:HighlightText()
+  ShowCopyDialog("Check PvP", ns.Display(name), url, ("Press %s-C to copy and close."):format(COPY_KEY), "Check PvP link copied.")
 end
 
--- Window ----------------------------------------------------------------------------------------------------------
-
--- The battlegrounds the client knows, in its own words, random ones left out as Blizzard's list does
--- (Blizzard_PVPUI/Mainline/Blizzard_PVPUI.lua:889-891). Blizzard's list also keeps only canEnter, which Forever leaves
--- false: it queues at battlemasters and has no PvP window (Blizzard_PVPUI ExcludeLoadGameType camelot). Should the
--- client report none, the three that Forever's battlemasters queue for, as Sakarnet Sync lists them, stand in
--- (BattlemasterList IDs 2, 3 and 1157, build 71139).
-local CLASSIC_BATTLEGROUNDS = { "Warsong Gulch", "Arathi Basin", "Darkspear Islands" }
-
-local function Battlegrounds()
-  local names = {}
-  for index = 1, GetNumBattlegroundTypes() do
-    local info = C_PvP.GetBattlegroundInfo(index)
-    if info and info.name and not info.isRandom then names[#names + 1] = info.name end
-  end
-  return #names > 0 and names or CLASSIC_BATTLEGROUNDS
+local function ShowCopySessionId()
+  local S = ns.session
+  if not S then return end
+  ShowCopyDialog("Session ID", S.id, S.id,
+    ("Press %s-C to copy. Session chat channel: /join %s."):format(COPY_KEY, S.channel or ""),
+    "Session ID copied.")
 end
 
--- The join view: why the window is empty, how to get in, and the Discord to copy.
-local function BuildJoin()
-  join = CreateFrame("Frame", nil, window.Inset)
-  join:SetPoint("TOPLEFT", PADDING, -PADDING)
-  join:SetPoint("BOTTOMRIGHT", -PADDING, PADDING)
-  local text = CreateText(join)
-  text:SetPoint("BOTTOMLEFT", join, "LEFT", 0, 2 * ROW)
-  text:SetPoint("BOTTOMRIGHT", join, "RIGHT", 0, 2 * ROW)
-  text:SetJustifyH("CENTER")
-  text:SetSpacing(4)
-  text:SetText(("%s is for members of the %s community. Press Ask to Join, and an officer whispers you an invite.")
-    :format(ns.title, ns.COMMUNITY))
-  local discord = CreateEditBox(join, BOX_W)
-  discord:SetPoint("TOP", text, "BOTTOM", 0, -PADDING)
-  discord:SetText(ns.DISCORD)
-  discord:SetCursorPosition(0)
-  discord:SetScript("OnTextChanged", function(self, userInput)
-    if not userInput then return end
-    self:SetText(ns.DISCORD)
-    self:HighlightText()
-  end)
-  discord:SetScript("OnEnterPressed", EditBox_ClearFocus)
-  local hint = CreateText(join, GameFontDisable)
-  hint:SetPoint("TOP", discord, "BOTTOM", 0, -4)
-  hint:SetText(("Discord. Click it, then press %s-C to copy."):format(COPY_KEY))
-end
+-- Role Dropdown Helper -------------------------------------------------------------------------------------------
 
-local function BuildBar()
-  bar.bg = CreateDropdown(window, DROPDOWN_W)
-  bar.bg:SetPoint("LEFT", window, "BOTTOMLEFT", LEFT, BAR_MIDDLE)
-  bar.bg:SetDefaultText(BATTLEGROUND)
-  bar.bg:SetupMenu(function(_, root)
-    for _, name in ipairs(Battlegrounds()) do
-      root:CreateRadio(name, function() return ns.form.bg == name end, function()
-        ns.form.bg = name
-        FormChanged()
-      end)
-    end
-  end)
-  HookTooltip(bar.bg, function(tooltip)
-    GameTooltip_SetTitle(tooltip, BATTLEGROUND)
-    GameTooltip_AddNormalLine(tooltip, "The battleground your group wants to play.")
-  end)
-
-  bar.size = CreateDropdown(window, SIZE_W)
-  bar.size:SetPoint("LEFT", bar.bg, "RIGHT", GAP, 0)
-  bar.size:SetupMenu(function(_, root)
-    for _, size in ipairs(ns.SIZES) do
-      root:CreateRadio(("%d Players"):format(size), function() return ns.form.size == size end, function()
-        ns.form.size = size
-        FormChanged()
-      end)
-    end
-  end)
-  HookTooltip(bar.size, function(tooltip)
-    GameTooltip_SetTitle(tooltip, "Group Size")
-    GameTooltip_AddNormalLine(tooltip, "Players the group needs before it splits into parties of 5.")
-  end)
-
-  bar.leave = CreateButton(window, LEAVE, BUTTON_W)
-  bar.leave:SetPoint("BOTTOMLEFT", LEFT, BAR_BORDER + GAP)
-  bar.leave:SetScript("OnClick", function()
-    if ns.premade then ns.Leave() else ns.DeclineSync() end
-  end)
-  HookTooltip(bar.leave, function(tooltip, self)
-    GameTooltip_SetTitle(tooltip, self:GetText())
-    if not ns.premade then return GameTooltip_AddNormalLine(tooltip, "Turns down their party sync.") end
-    GameTooltip_AddNormalLine(tooltip, ns.test and "Ends the test. Nothing was sent to anyone."
-      or ns.premade.session and ns.premade.id == ns.me and "Ends the party sync for every party. The parties stay."
-      or ns.premade.session and "Takes your party out of the party sync. Your party stays."
-      or ns.premade.id == ns.me and "Takes your group off the list. Your raid stays."
-      or ns.Step() == "wait" and "Withdraws your request to join." or "Stops showing this group's steps. Your group stays.")
-  end)
-
-  bar.needs = CreateDropdown(window, DROPDOWN_W)
-  bar.needs:SetDefaultText(("%s: %s"):format(NEED, NONE))
-  bar.needs:SetupMenu(function(_, root)
+local function SetupRoleDropdown(dropdown)
+  dropdown:SetupMenu(function(_, root)
     root:CreateTitle(ROLE)
-    for _, token in ipairs(ns.ROLES) do root:CreateCheckbox(ns.NeedName(token), IsNeeded, ToggleNeed, token) end
-    root:CreateDivider()
-    root:CreateTitle(CLASS)
-    for _, token in ipairs(CLASS_SORT_ORDER) do root:CreateCheckbox(ns.NeedName(token), IsNeeded, ToggleNeed, token) end
-  end)
-  bar.needs:SetSelectionText(function()
-    local count, last = 0, nil
-    for _, token in ipairs(ns.NEEDS) do
-      if ns.form.needs[token] then count, last = count + 1, token end
+    for _, role in ipairs(ns.ROLES) do
+      local label = ns.RoleIconMarkup(role, 14) .. " " .. ns.ROLE_NAMES[role]
+      root:CreateRadio(label, function() return ns.GetMyRole() == role end, function()
+        ns.SetMyRole(role)
+      end)
     end
-    return ("%s: %s"):format(NEED, count == 0 and NONE or count == 1 and ns.NeedName(last) or count)
   end)
-  HookTooltip(bar.needs, function(tooltip)
-    GameTooltip_SetTitle(tooltip, NEED)
-    GameTooltip_AddNormalLine(tooltip, "The roles and classes your group still needs.")
+  dropdown:SetSelectionText(function()
+    local r = ns.GetMyRole()
+    return ns.RoleIconMarkup(r, 14) .. " " .. ns.ROLE_NAMES[r]
+  end)
+end
+
+-- Tab 1: Sessions Pane (Session ID Join + Two-Column Ongoing Session Browser & Member Inspector) -----------------
+
+local BROWSER_LIST_W = 360 -- 360 + 8 gap + 536 detail = 904 (INSET_W)
+local BROWSER_DETAIL_X = 368
+local BROWSER_DETAIL_W = 536
+local BROWSER_COL_TOP = -56
+local BROWSER_COL_H = 400 -- 56 + 400 + 16 bottom padding = 472 (INSET_H)
+
+local sessionRows = {}
+local detailPools = { header = {}, member = {}, note = {} }
+local detailUsed = { header = 0, member = 0, note = 0 }
+local selectedSessionId = nil
+local lobbyBar = {}
+
+local function StatusLabel(status)
+  if status == "inbg" then return GRAY_FONT_COLOR:WrapTextInColorCode("In Battleground") end
+  if status == "queued" then return NORMAL_FONT_COLOR:WrapTextInColorCode("In Queue") end
+  if status == "queueing" then return YELLOW_FONT_COLOR:WrapTextInColorCode("Queueing") end
+  return GREEN_FONT_COLOR:WrapTextInColorCode("Forming")
+end
+
+local function BuildSessionsPane(win, parent)
+  local pane = CreateFrame("Frame", nil, parent)
+  pane:SetAllPoints()
+
+  -- Top strip: Session ID quick join + My Role selector (y = -16, height 24)
+  local joinLabel = CreateText(pane, GameFontNormal)
+  joinLabel:SetPoint("TOPLEFT", PADDING, -PADDING - 6)
+  joinLabel:SetText("Session ID")
+
+  local roleDD = CreateDropdown(pane, 112)
+  roleDD:SetPoint("TOPRIGHT", -PADDING, -PADDING)
+  SetupRoleDropdown(roleDD)
+  HookTooltip(roleDD, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Your Role")
+    GameTooltip_AddNormalLine(tooltip, "Sets your role when joining, applying, or waiting for a session.")
+  end)
+  pane.roleDD = roleDD
+
+  local joinBtn = CreateButton(pane, "Join Session", 128)
+  joinBtn:SetPoint("RIGHT", roleDD, "LEFT", -GAP, 0)
+  joinBtn:Disable()
+
+  local joinBox = CreateHintBox(pane, "Enter session ID, for example CPQ-wild-rabbit-howling")
+  joinBox:SetPoint("LEFT", joinLabel, "RIGHT", GAP + 5, 0) -- 5 px for InputBox left cap
+  joinBox:SetPoint("RIGHT", joinBtn, "LEFT", -GAP, 0)
+  joinBox:HookScript("OnTextChanged", function(self)
+    joinBtn:SetEnabled(ns.NormalizeSessionId(self:GetText()) ~= nil)
+  end)
+  local function DoJoinById()
+    local id = ns.NormalizeSessionId(joinBox:GetText())
+    if not id then return end
+    ns.JoinSessionById(id)
+    joinBox:SetText("")
+    joinBox:ClearFocus()
+  end
+  joinBtn:SetScript("OnClick", DoJoinById)
+  joinBox:SetScript("OnEnterPressed", DoJoinById)
+  HookTooltip(joinBtn, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, "Join Session")
+    GameTooltip_AddNormalLine(tooltip, "Joins this session and its shared chat channel. Party leaders claim an open party slot. Solo players apply or join the waiting list.")
+    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, "Type or paste a session ID first.") end
   end)
 
-  bar.main = CreateButton(window, LIST_GROUP, BUTTON_W)
-  bar.main:SetPoint("BOTTOMRIGHT", RIGHT, BAR_BORDER + GAP)
-  bar.main:SetMotionScriptsWhileDisabled(true)
-  bar.main:SetScript("OnClick", function() action.run() end)
-  HookTooltip(bar.main, function(tooltip, self)
-    GameTooltip_SetTitle(tooltip, action.label)
-    GameTooltip_AddNormalLine(tooltip, action.tip)
-    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, action.reason) end
+  local div1 = CreateHorizontalDivider(pane)
+  div1:SetPoint("TOPLEFT", PADDING, -48)
+  div1:SetPoint("TOPRIGHT", -PADDING, -48)
+
+  -- Left column: Ongoing Sessions list
+  local listCol = CreateFrame("Frame", nil, pane)
+  listCol:SetPoint("TOPLEFT", 0, BROWSER_COL_TOP)
+  listCol:SetSize(BROWSER_LIST_W, BROWSER_COL_H)
+
+  local listTitle = CreateText(listCol, GameFontNormal)
+  listTitle:SetPoint("TOPLEFT", PADDING, 0)
+  listTitle:SetText("Ongoing Sessions")
+  pane.listTitle = listTitle
+
+  local scroll = CreateFrame("ScrollFrame", nil, listCol, "ScrollFrameTemplate")
+  scroll:SetPoint("TOPLEFT", PADDING, -24)
+  scroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), 0)
+  scroll.ScrollBar:SetHideIfUnscrollable(true)
+  scroll.content = CreateFrame("Frame", nil, scroll)
+  scroll.content:SetSize(BROWSER_LIST_W - 2 * PADDING - GUTTER, 1)
+  scroll:SetScrollChild(scroll.content)
+  pane.scroll = scroll
+
+  local empty = CreateText(listCol, GameFontDisable)
+  empty:SetPoint("LEFT", scroll, "LEFT", 0, 0)
+  empty:SetPoint("RIGHT", scroll, "RIGHT", 0, 0)
+  empty:SetJustifyH("CENTER")
+  empty:SetSpacing(4)
+  empty:SetText("No ongoing sessions yet. Enter a session ID above or start a new session below.")
+  pane.empty = empty
+
+  -- Vertical divider between left list and right member inspector
+  local vdiv = CreateVerticalDivider(pane)
+  vdiv:SetPoint("TOPLEFT", BROWSER_LIST_W + 3, BROWSER_COL_TOP)
+  vdiv:SetHeight(BROWSER_COL_H)
+
+  -- Right column: Selected Ongoing Session Inspector (parties, members, roles, apply/waitlist)
+  local detailCol = CreateFrame("Frame", nil, pane)
+  detailCol:SetPoint("TOPLEFT", BROWSER_DETAIL_X, BROWSER_COL_TOP)
+  detailCol:SetSize(BROWSER_DETAIL_W, BROWSER_COL_H)
+  pane.detailCol = detailCol
+
+  local detailEmpty = CreateText(detailCol, GameFontDisable)
+  detailEmpty:SetPoint("LEFT", PADDING, 0)
+  detailEmpty:SetPoint("RIGHT", -PADDING, 0)
+  detailEmpty:SetJustifyH("CENTER")
+  detailEmpty:SetText("Select an ongoing session to view its parties, members, and waiting list.")
+  pane.detailEmpty = detailEmpty
+
+  local detailBody = CreateFrame("Frame", nil, detailCol)
+  detailBody:SetAllPoints()
+  detailBody:Hide()
+  pane.detailBody = detailBody
+
+  detailBody.status = CreateText(detailBody, GameFontHighlight)
+  detailBody.status:SetPoint("TOPRIGHT", -PADDING, 0)
+  detailBody.status:SetJustifyH("RIGHT")
+
+  detailBody.title = CreateText(detailBody, GameFontNormal)
+  detailBody.title:SetPoint("TOPLEFT", PADDING, 0)
+  detailBody.title:SetPoint("TOPRIGHT", detailBody.status, "TOPLEFT", -GAP, 0)
+  detailBody.title:SetWordWrap(false)
+
+  detailBody.meta = CreateText(detailBody, GameFontHighlight)
+  detailBody.meta:SetPoint("TOPLEFT", PADDING, -20)
+  detailBody.meta:SetPoint("TOPRIGHT", -PADDING, -20)
+  detailBody.meta:SetWordWrap(false)
+
+  detailBody.note = CreateText(detailBody, GameFontDisable)
+  detailBody.note:SetPoint("TOPLEFT", PADDING, -38)
+  detailBody.note:SetPoint("TOPRIGHT", -PADDING, -38)
+  detailBody.note:SetWordWrap(false)
+
+  local detailScroll = CreateFrame("ScrollFrame", nil, detailBody, "ScrollFrameTemplate")
+  detailScroll:SetPoint("TOPLEFT", PADDING, -60)
+  detailScroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), ROW + GAP)
+  detailScroll.ScrollBar:SetHideIfUnscrollable(true)
+  detailScroll.content = CreateFrame("Frame", nil, detailScroll)
+  detailScroll.content:SetSize(BROWSER_DETAIL_W - 2 * PADDING - GUTTER, 1)
+  detailScroll:SetScrollChild(detailScroll.content)
+  detailBody.scroll = detailScroll
+
+  detailBody.applyBtn = CreateButton(detailBody, "Apply", 128)
+  detailBody.applyBtn:SetPoint("BOTTOMRIGHT", -PADDING, 0)
+
+  detailBody.partyBtn = CreateButton(detailBody, "Join Party", 112)
+  detailBody.partyBtn:SetPoint("RIGHT", detailBody.applyBtn, "LEFT", -GAP, 0)
+
+  detailBody.applyNote = CreateHintBox(detailBody, "Optional note when applying")
+  detailBody.applyNote:SetPoint("LEFT", detailBody, "BOTTOMLEFT", PADDING + 5, ROW / 2)
+  detailBody.applyNote:SetPoint("RIGHT", detailBody.partyBtn, "LEFT", -GAP, 0)
+  detailBody.applyNote:SetMaxLetters(24)
+  detailBody.applyNote:SetScript("OnEnterPressed", EditBox_ClearFocus)
+
+  -- Bottom bar controls for creating a new session (shown on Tab 1)
+  lobbyBar.bg = CreateDropdown(win, 160)
+  lobbyBar.bg:SetPoint("LEFT", win, "BOTTOMLEFT", LEFT_EDGE, BAR_MIDDLE)
+  lobbyBar.bg:SetDefaultText(BATTLEGROUND)
+  lobbyBar.bg:SetupMenu(function(_, root)
+    for _, name in ipairs(ns.Battlegrounds()) do
+      root:CreateRadio(name, function() return (ns.form.bg or ns.Battlegrounds()[1]) == name end, function()
+        ns.form.bg = name
+        ns.Refresh()
+      end)
+    end
+  end)
+  HookTooltip(lobbyBar.bg, function(tooltip)
+    GameTooltip_SetTitle(tooltip, BATTLEGROUND)
+    GameTooltip_AddNormalLine(tooltip, "The battleground for your new session.")
   end)
 
-  bar.extra = CreateButton(window, "", BUTTON_W)
-  bar.extra:SetPoint("RIGHT", bar.main, "LEFT", -GAP, 0)
-  bar.extra:SetMotionScriptsWhileDisabled(true)
-  bar.extra:SetScript("OnClick", function() extra.run() end)
-  HookTooltip(bar.extra, function(tooltip, self)
-    GameTooltip_SetTitle(tooltip, extra.label)
-    GameTooltip_AddNormalLine(tooltip, extra.tip)
-    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, extra.reason) end
+  lobbyBar.setup = CreateDropdown(win, 96)
+  lobbyBar.setup:SetPoint("LEFT", lobbyBar.bg, "RIGHT", GAP, 0)
+  lobbyBar.setup:SetupMenu(function(_, root)
+    root:CreateRadio("2x5 (10)", function() return ns.form.maxParties == 2 end, function()
+      ns.form.maxParties = 2
+      ns.Refresh()
+    end)
+    root:CreateRadio("3x5 (15)", function() return ns.form.maxParties == 3 end, function()
+      ns.form.maxParties = 3
+      ns.Refresh()
+    end)
+  end)
+  HookTooltip(lobbyBar.setup, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Session Setup")
+    GameTooltip_AddNormalLine(tooltip, "Choose 2x5 for two parties of 5 or 3x5 for three parties of 5.")
   end)
 
-  -- After Leave, its art starting 5 right of Leave for the cap (InputBoxTemplates.xml:49). Its right end follows the
-  -- buttons shown, in LayoutBar.
-  bar.say = CreateHintBox(window, "Message all parties")
-  bar.say:SetPoint("LEFT", bar.leave, "RIGHT", GAP + 5, 0)
-  bar.say:SetMaxBytes(SAY_MAX)
-  bar.say:SetScript("OnEnterPressed", function(self)
-    ns.Say(self:GetText())
+  local priv = CreateFrame("CheckButton", nil, win, "CheckboxWithLabelTemplate")
+  priv:SetSize(24, 24)
+  priv:SetPoint("LEFT", lobbyBar.setup, "RIGHT", GAP, 0)
+  priv.Text:SetFontObject(GameFontHighlight)
+  priv.Text:ClearAllPoints()
+  priv.Text:SetPoint("LEFT", priv, "RIGHT", 4, 0)
+  priv.Text:SetText("Private")
+  priv:SetHitRectInsets(0, -math.ceil(priv.Text:GetStringWidth() + 4), 0, 0)
+  priv:SetScript("OnClick", function(self)
+    ns.form.private = self:GetChecked() and true or false
+  end)
+  HookTooltip(priv, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Private Session")
+    GameTooltip_AddNormalLine(tooltip, "Hides the session from the Ongoing Sessions list. Only players with your session ID can join.")
+  end)
+  lobbyBar.priv = priv
+
+  lobbyBar.create = CreateButton(win, "New Session", 128)
+  lobbyBar.create:SetPoint("BOTTOMRIGHT", RIGHT_EDGE, BAR_BORDER + GAP)
+  lobbyBar.create:SetScript("OnClick", function()
+    ns.CreateSession({
+      bg = ns.form.bg or ns.Battlegrounds()[1],
+      maxParties = ns.form.maxParties,
+      private = ns.form.private,
+      note = ns.form.note,
+    })
+  end)
+  HookTooltip(lobbyBar.create, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "New Session")
+    GameTooltip_AddNormalLine(tooltip, "Creates a new session with a shareable ID and a dedicated session chat channel.")
+  end)
+
+  lobbyBar.note = CreateHintBox(win, "Optional note, for example voice or min rank")
+  lobbyBar.note:SetPoint("LEFT", priv.Text, "RIGHT", PADDING + 5, 0)
+  lobbyBar.note:SetPoint("RIGHT", lobbyBar.create, "LEFT", -GAP, 0)
+  lobbyBar.note:SetMaxLetters(40)
+  lobbyBar.note:SetScript("OnEnterPressed", EditBox_ClearFocus)
+  lobbyBar.note:HookScript("OnEditFocusLost", function(self)
+    ns.form.note = strtrim(self:GetText() or "")
+  end)
+  HookTooltip(lobbyBar.note, function(tooltip)
+    GameTooltip_SetTitle(tooltip, LABEL_NOTE)
+    GameTooltip_AddNormalLine(tooltip, "Shown on the Ongoing Sessions list.")
+  end)
+
+  return pane
+end
+
+local function AcquireSessionRow(index)
+  if sessionRows[index] then return sessionRows[index] end
+  local row = CreateFrame("Button", nil, sessionsPane.scroll.content)
+  row:SetHeight(SESSION_ROW_H)
+  row.line = CreateHoverLine(row)
+  row:SetScript("OnClick", function(self)
+    if not self.entry then return end
+    PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+    selectedSessionId = self.entry.id
+    ns.RequestSessionDetails(selectedSessionId)
+    ns.Refresh()
+  end)
+  row:SetScript("OnEnter", function(self)
+    if self.entry and self.entry.id ~= selectedSessionId then self.line:SetAlpha(0.10) end
+    if not self.entry then return end
+    local e = self.entry
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip_SetTitle(GameTooltip, e.id)
+    GameTooltip_AddColoredDoubleLine(GameTooltip, BATTLEGROUND, e.bg, NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    GameTooltip_AddColoredDoubleLine(GameTooltip, "Players", ("%d of %d (%d of %d parties)"):format(
+      e.playerCount or 0, e.maxParties * 5, e.partyCount or 0, e.maxParties), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    GameTooltip_AddColoredDoubleLine(GameTooltip, "Host", ns.Display(e.host), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    GameTooltip_AddInstructionLine(GameTooltip, "Click to inspect parties and members.")
+    GameTooltip:Show()
+  end)
+  row:SetScript("OnLeave", function(self)
+    self.line:SetAlpha(self.entry and self.entry.id == selectedSessionId and 0.20 or 0)
+    GameTooltip_Hide()
+  end)
+
+  row.right = CreateText(row, GameFontHighlight)
+  row.right:SetPoint("TOPRIGHT", -6, -6)
+  row.right:SetJustifyH("RIGHT")
+
+  row.top = CreateText(row, GameFontNormal)
+  row.top:SetPoint("TOPLEFT", 6, -6)
+  row.top:SetPoint("TOPRIGHT", row.right, "TOPLEFT", -GAP, 0)
+  row.top:SetWordWrap(false)
+
+  row.bottomRight = CreateText(row, GameFontHighlight)
+  row.bottomRight:SetPoint("TOPRIGHT", -6, -24)
+  row.bottomRight:SetJustifyH("RIGHT")
+
+  row.bottom = CreateText(row, GameFontDisable)
+  row.bottom:SetPoint("TOPLEFT", 6, -24)
+  row.bottom:SetPoint("TOPRIGHT", row.bottomRight, "TOPLEFT", -GAP, 0)
+  row.bottom:SetWordWrap(false)
+
+  sessionRows[index] = row
+  return row
+end
+
+local function AcquireDetailRow(kind)
+  detailUsed[kind] = detailUsed[kind] + 1
+  local pool = detailPools[kind]
+  local row = pool[detailUsed[kind]]
+  if row then return row end
+  local parent = sessionsPane.detailBody.scroll.content
+  if kind == "header" then
+    row = CreateFrame("Frame", nil, parent)
+    row:SetHeight(HEADER_H)
+    local bg = row:CreateTexture(nil, "BACKGROUND")
+    bg:SetAtlas("common-button-list-collapseExpand")
+    bg:SetAllPoints()
+    row.count = CreateText(row, GameFontHighlight)
+    row.count:SetPoint("RIGHT", -8, 0)
+    row.count:SetJustifyH("RIGHT")
+    row.title = CreateText(row, GameFontNormal)
+    row.title:SetPoint("LEFT", 10, 0)
+    row.title:SetPoint("RIGHT", row.count, "LEFT", -GAP, 0)
+    row.title:SetWordWrap(false)
+  elseif kind == "member" then
+    row = CreateFrame("Button", nil, parent)
+    row:SetHeight(PLAYER_H)
+    row.line = CreateHoverLine(row)
+    row:SetScript("OnClick", function(self)
+      if self.member then ShowCheckPvP(self.member.name) end
+    end)
+    row:SetScript("OnEnter", function(self)
+      self.line:SetAlpha(0.10)
+      if not self.member then return end
+      local m = self.member
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip_SetTitle(GameTooltip, ns.Display(m.name))
+      local clsSpec = (m.spec ~= "" and (m.spec .. " ") or "") .. ns.ClassName(m.class)
+      GameTooltip_AddColoredDoubleLine(GameTooltip, "Spec and Role",
+        ("%s (%s)"):format(clsSpec, ns.ROLE_NAMES[m.role] or m.role), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+      GameTooltip_AddInstructionLine(GameTooltip, "Click to copy Check PvP link.")
+      GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function(self)
+      self.line:SetAlpha(0)
+      GameTooltip_Hide()
+    end)
+    row.roleIcon = row:CreateTexture(nil, "ARTWORK")
+    row.roleIcon:SetSize(16, 16)
+    row.roleIcon:SetPoint("LEFT", 2, 0)
+    row.classIcon = row:CreateTexture(nil, "ARTWORK")
+    row.classIcon:SetSize(16, 16)
+    row.classIcon:SetPoint("LEFT", row.roleIcon, "RIGHT", 4, 0)
+    row.right = CreateText(row, GameFontDisable)
+    row.right:SetPoint("RIGHT", -4, 0)
+    row.right:SetJustifyH("RIGHT")
+    row.name = CreateText(row, GameFontHighlight)
+    row.name:SetPoint("LEFT", row.classIcon, "RIGHT", 4, 0)
+    row.name:SetPoint("RIGHT", row.right, "LEFT", -GAP, 0)
+    row.name:SetWordWrap(false)
+  else
+    row = CreateFrame("Frame", nil, parent)
+    row:SetHeight(PLAYER_H)
+    row.text = CreateText(row, GameFontDisable)
+    row.text:SetPoint("LEFT", 2, 0)
+    row.text:SetPoint("RIGHT", -4, 0)
+    row.text:SetWordWrap(false)
+  end
+  pool[detailUsed[kind]] = row
+  return row
+end
+
+local function RefreshSelectedSessionDetail(entry, canLeadParty)
+  local body = sessionsPane.detailBody
+  sessionsPane.detailEmpty:SetShown(entry == nil)
+  body:SetShown(entry ~= nil)
+  if not entry then return end
+
+  local maxPlayers = entry.maxParties * ns.PARTY_SIZE
+  local full = (entry.playerCount or 0) >= maxPlayers
+  body.title:SetText(("%s, %dx5  %s"):format(
+    entry.bg or BATTLEGROUND, entry.maxParties, HIGHLIGHT_FONT_COLOR:WrapTextInColorCode(entry.id)))
+  body.status:SetText(StatusLabel(entry.status))
+
+  local roleText = ("%s %d  %s %d  %s %d"):format(
+    ns.RoleIconMarkup("TANK", 12), entry.tanks or 0,
+    ns.RoleIconMarkup("HEALER", 12), entry.healers or 0,
+    ns.RoleIconMarkup("DAMAGER", 12), entry.dps or 0)
+  local waitText = (entry.waitCount or 0) > 0 and (", %d waiting"):format(entry.waitCount) or ""
+  local hostText = ns.ClassColored(entry.hostClass, ns.Display(entry.host)) .. LEADER_CROWN
+  body.meta:SetText(("%d of %d players%s   %s   Host: %s"):format(
+    entry.playerCount or 0, maxPlayers, waitText, roleText, hostText))
+
+  local chanName = ns.SessionChannelName(entry.id) or ""
+  if entry.note and entry.note ~= "" then
+    body.note:SetText(("%s  Channel: /join %s"):format(entry.note, chanName))
+  else
+    body.note:SetText(("Session chat channel: /join %s"):format(chanName))
+  end
+
+  -- Render live parties and members
+  for kind in pairs(detailUsed) do detailUsed[kind] = 0 end
+  local y = -2
+  if not entry.parties then
+    local noteRow = AcquireDetailRow("note")
+    noteRow:ClearAllPoints()
+    noteRow:SetPoint("TOPLEFT", 0, y)
+    noteRow:SetPoint("TOPRIGHT", 0, y)
+    noteRow.text:SetText("Loading session roster from host...")
+    noteRow:Show()
+    y = y - PLAYER_H - ROW_SPACING
+  else
+    for k = 1, entry.maxParties do
+      local p = entry.parties[k]
+      local members = p and p.members or {}
+      local hdr = AcquireDetailRow("header")
+      hdr:ClearAllPoints()
+      hdr:SetPoint("TOPLEFT", 0, y)
+      hdr:SetPoint("TOPRIGHT", 0, y)
+      if p and p.leader then
+        local ldrClass = members[1] and members[1].class or nil
+        hdr.title:SetText(("Party %d: %s"):format(k, ns.ClassColored(ldrClass, ns.Display(p.leader))))
+        local col = #members >= ns.PARTY_SIZE and GREEN_FONT_COLOR or HIGHLIGHT_FONT_COLOR
+        hdr.count:SetText(col:WrapTextInColorCode(("%d/%d"):format(#members, ns.PARTY_SIZE)))
+      else
+        hdr.title:SetText(GRAY_FONT_COLOR:WrapTextInColorCode(("Party %d: Open"):format(k)))
+        hdr.count:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("0/5"))
+      end
+      hdr:Show()
+      y = y - HEADER_H - ROW_SPACING
+
+      if p and p.leader and #members > 0 then
+        for i, m in ipairs(members) do
+          local row = AcquireDetailRow("member")
+          row.member = m
+          row:ClearAllPoints()
+          row:SetPoint("TOPLEFT", 20, y) -- Statistics list native 20 px indent (design.md Lists)
+          row:SetPoint("TOPRIGHT", 0, y)
+          row.roleIcon:SetAtlas(ns.RoleIconAtlas(m.role))
+          local clsAtlas = ns.ClassIconAtlas(m.class)
+          if clsAtlas then row.classIcon:SetAtlas(clsAtlas); row.classIcon:Show() else row.classIcon:Hide() end
+          local disp = ns.ClassColored(m.class, ns.Display(m.name))
+          row.name:SetText(i == 1 and (disp .. LEADER_CROWN) or disp)
+          local parts = {}
+          if m.spec and m.spec ~= "" then parts[#parts + 1] = ns.ShortSpec(m.spec) end
+          if (m.ilvl or 0) > 0 then parts[#parts + 1] = ("%s %d"):format(ITEM_LEVEL_ABBR, m.ilvl) end
+          row.right:SetText(table.concat(parts, ", "))
+          row:Show()
+          y = y - PLAYER_H - ROW_SPACING
+        end
+        if #members < ns.PARTY_SIZE then
+          local openRow = AcquireDetailRow("note")
+          openRow:ClearAllPoints()
+          openRow:SetPoint("TOPLEFT", 20, y)
+          openRow:SetPoint("TOPRIGHT", 0, y)
+          local openCount = ns.PARTY_SIZE - #members
+          openRow.text:SetText(("%d open player |4slot:slots; in Party %d."):format(openCount, k))
+          openRow:Show()
+          y = y - PLAYER_H - ROW_SPACING
+        end
+      else
+        local openRow = AcquireDetailRow("note")
+        openRow:ClearAllPoints()
+        openRow:SetPoint("TOPLEFT", 20, y)
+        openRow:SetPoint("TOPRIGHT", 0, y)
+        openRow.text:SetText("Open party slot. Party leaders can click Join Party.")
+        openRow:Show()
+        y = y - PLAYER_H - ROW_SPACING
+      end
+    end
+  end
+
+  for kind, pool in pairs(detailPools) do
+    for i = detailUsed[kind] + 1, #pool do pool[i]:Hide() end
+  end
+  body.scroll.content:SetHeight(math.max(1, -y))
+
+  -- Action buttons at bottom of inspector
+  local isCurrent = ns.session and ns.session.id == entry.id
+  if isCurrent then
+    body.partyBtn:Hide()
+    body.applyNote:Hide()
+    body.applyBtn:SetText("Open Session")
+    body.applyBtn:Enable()
+    body.applyBtn:SetScript("OnClick", function() ns.SelectTab(2) end)
+  else
+    local hasPartySlot = (entry.partyCount or 0) < entry.maxParties
+    local showParty = hasPartySlot and canLeadParty
+    body.partyBtn:SetShown(showParty)
+    body.partyBtn:SetEnabled(showParty)
+    body.partyBtn:SetScript("OnClick", function()
+      ns.JoinSessionById(entry.id, true, strtrim(body.applyNote:GetText() or ""))
+    end)
+
+    body.applyNote:Show()
+    body.applyNote:ClearAllPoints()
+    body.applyNote:SetPoint("LEFT", body, "BOTTOMLEFT", PADDING + 5, ROW / 2)
+    body.applyNote:SetPoint("RIGHT", showParty and body.partyBtn or body.applyBtn, "LEFT", -GAP, 0)
+
+    body.applyBtn:SetText(full and "Join Waitlist" or "Apply")
+    body.applyBtn:Enable()
+    body.applyBtn:SetScript("OnClick", function()
+      local note = strtrim(body.applyNote:GetText() or "")
+      body.applyNote:SetText("")
+      body.applyNote:ClearFocus()
+      ns.ApplyToSession(entry.id, full and "waitlist" or "apply", note)
+    end)
+  end
+end
+
+local function RefreshSessionsPane()
+  local list = {}
+  for _, e in pairs(ns.directory) do
+    list[#list + 1] = e
+  end
+  table.sort(list, function(a, b)
+    if (a.isSelf == true) ~= (b.isSelf == true) then return a.isSelf == true end
+    return a.id < b.id
+  end)
+
+  if #list == 0 then
+    selectedSessionId = nil
+  elseif not (selectedSessionId and ns.directory[selectedSessionId]) then
+    selectedSessionId = list[1].id
+    ns.RequestSessionDetails(selectedSessionId)
+  end
+
+  sessionsPane.listTitle:SetText(#list > 0 and ("Ongoing Sessions (%d)"):format(#list) or "Ongoing Sessions")
+  sessionsPane.empty:SetShown(#list == 0)
+
+  local y = -2
+  local canLeadParty = (not ns.group.InRaid()) and (not ns.group.InGroup() or ns.group.IsLeader())
+  for i, e in ipairs(list) do
+    local row = AcquireSessionRow(i)
+    row.entry = e
+    row:ClearAllPoints()
+    row:SetPoint("TOPLEFT", 0, y)
+    row:SetPoint("TOPRIGHT", 0, y)
+
+    local selected = (e.id == selectedSessionId)
+    row.line:SetAlpha(selected and 0.20 or 0)
+
+    row.top:SetText(("%s, %dx5"):format(e.bg or BATTLEGROUND, e.maxParties))
+    row.right:SetText(StatusLabel(e.status))
+
+    local maxPlayers = e.maxParties * ns.PARTY_SIZE
+    local waitStr = (e.waitCount or 0) > 0 and (", %d wait"):format(e.waitCount) or ""
+    row.bottom:SetText(("%d/%d players%s"):format(e.playerCount or 0, maxPlayers, waitStr))
+    row.bottomRight:SetText(("%s%d %s%d %s%d"):format(
+      ns.RoleIconMarkup("TANK", 12), e.tanks or 0,
+      ns.RoleIconMarkup("HEALER", 12), e.healers or 0,
+      ns.RoleIconMarkup("DAMAGER", 12), e.dps or 0))
+
+    row:Show()
+    y = y - SESSION_ROW_H - ROW_SPACING
+  end
+  for i = #list + 1, #sessionRows do sessionRows[i]:Hide() end
+  sessionsPane.scroll.content:SetHeight(math.max(1, -y))
+
+  RefreshSelectedSessionDetail(selectedSessionId and ns.directory[selectedSessionId] or nil, canLeadParty)
+
+  sessionsPane.roleDD:GenerateMenu()
+  lobbyBar.bg:GenerateMenu()
+  lobbyBar.setup:GenerateMenu()
+  lobbyBar.priv:SetChecked(ns.form.private == true)
+end
+
+-- Tab 2: Active Session Pane (2x5 or 3x5 Party Columns + Applicants & Waiting List) ------------------------------
+
+local partyCols = {}
+local colDividers = {}
+local waitRows = {}
+local sessionBar = {}
+
+local function OpenPlayerContextMenu(owner, member, slot)
+  MenuUtil.CreateContextMenu(owner, function(_, root)
+    root:CreateTitle(ns.Display(member.name))
+    root:CreateButton("Copy Check PvP Link", function() ShowCheckPvP(member.name) end)
+    if ns.IsPartyLeaderInSession() and member.name ~= ns.me then
+      root:CreateDivider()
+      local btn = root:CreateButton("Remove from Party", function() ns.KickFromParty(member.name, slot) end)
+      btn:SetTooltip(function(tooltip)
+        GameTooltip_SetTitle(tooltip, "Remove from Party")
+        GameTooltip_AddNormalLine(tooltip, slot == ns.session.mySlot
+          and "Removes this player from your party."
+          or "Asks that party's leader to remove this player.")
+      end)
+    end
+  end)
+end
+
+local function CreatePartyColumn(parent, slot)
+  local col = CreateFrame("Frame", nil, parent)
+  col.slot = slot
+
+  -- Native Blizzard Statistics-style header bar (design.md Collapsible header):
+  -- locked ADD highlight + native radial tick mark when selected as the invite target.
+  local hdr = CreateFrame("Button", nil, col)
+  hdr:SetHeight(HEADER_H)
+  hdr:SetPoint("TOPLEFT", PADDING, 0)
+  hdr:SetPoint("TOPRIGHT", -PADDING, 0)
+  local bg = hdr:CreateTexture(nil, "BACKGROUND")
+  bg:SetAtlas("common-button-list-collapseExpand")
+  bg:SetAllPoints()
+  local hl = hdr:CreateTexture(nil, "HIGHLIGHT")
+  hl:SetAtlas("common-button-list-collapseExpand")
+  hl:SetAllPoints()
+  hl:SetBlendMode("ADD")
+  hl:SetAlpha(0.3)
+  hdr.selected = hdr:CreateTexture(nil, "BORDER")
+  hdr.selected:SetAtlas("common-button-list-collapseExpand")
+  hdr.selected:SetAllPoints()
+  hdr.selected:SetBlendMode("ADD")
+  hdr.selected:SetAlpha(0.3)
+  hdr.selected:Hide()
+
+  hdr.count = CreateText(hdr, GameFontHighlight)
+  hdr.count:SetPoint("RIGHT", -8, 0)
+  hdr.count:SetJustifyH("RIGHT")
+
+  hdr.targetTick = hdr:CreateTexture(nil, "ARTWORK")
+  hdr.targetTick:SetAtlas("common-dropdown-icon-radialtick-yellow")
+  hdr.targetTick:SetSize(16, 16)
+  hdr.targetTick:SetPoint("RIGHT", hdr.count, "LEFT", -4, 0)
+  hdr.targetTick:Hide()
+
+  hdr.title = CreateText(hdr, GameFontNormal)
+  hdr.title:SetPoint("LEFT", 10, 0)
+  hdr.title:SetPoint("RIGHT", hdr.targetTick, "LEFT", -4, 0)
+  hdr.title:SetWordWrap(false)
+
+  hdr:SetScript("OnMouseDown", function(self) self.title:AdjustPointsOffset(1, -1) end)
+  hdr:SetScript("OnMouseUp", function(self) self.title:AdjustPointsOffset(-1, 1) end)
+  hdr:SetScript("OnClick", function()
+    local S = ns.session
+    if not (S and ns.IsPartyLeaderInSession()) then return end
+    PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+    S.addTarget = (S.addTarget == slot) and 0 or slot
+    ns.Refresh()
+  end)
+  HookTooltip(hdr, function(tooltip)
+    GameTooltip_SetTitle(tooltip, ("Party %d"):format(slot))
+    GameTooltip_AddNormalLine(tooltip, "Sets this party as the target when inviting players. Click again for Auto.")
+  end)
+  col.hdr = hdr
+
+  -- Status strip under header: battlemaster / queue timing on left, NTP sync on right
+  col.syncText = CreateText(col, GameFontDisable)
+  col.syncText:SetPoint("TOPRIGHT", hdr, "BOTTOMRIGHT", -4, -4)
+  col.syncText:SetJustifyH("RIGHT")
+
+  col.statusText = CreateText(col, GameFontDisable)
+  col.statusText:SetPoint("TOPLEFT", hdr, "BOTTOMLEFT", 4, -4)
+  col.statusText:SetPoint("TOPRIGHT", col.syncText, "TOPLEFT", -GAP, 0)
+  col.statusText:SetWordWrap(false)
+
+  -- 5 fixed player rows
+  col.rows = {}
+  for i = 1, ns.PARTY_SIZE do
+    local r = CreateFrame("Button", nil, col)
+    r:SetHeight(PLAYER_H)
+    local rowY = -(HEADER_H + 22 + (i - 1) * (PLAYER_H + PLAYER_GAP))
+    r:SetPoint("TOPLEFT", PADDING, rowY)
+    r:SetPoint("TOPRIGHT", -PADDING, rowY)
+    r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    r.line = CreateHoverLine(r)
+
+    r.roleIcon = r:CreateTexture(nil, "ARTWORK")
+    r.roleIcon:SetSize(16, 16)
+    r.roleIcon:SetPoint("LEFT", 2, 0)
+
+    r.classIcon = r:CreateTexture(nil, "ARTWORK")
+    r.classIcon:SetSize(16, 16)
+    r.classIcon:SetPoint("LEFT", r.roleIcon, "RIGHT", 4, 0)
+
+    r.badge = CreateText(r, GameFontDisable)
+    r.badge:SetPoint("RIGHT", -4, 0)
+    r.badge:SetJustifyH("RIGHT")
+
+    r.spec = CreateText(r, GameFontDisable)
+    r.spec:SetPoint("RIGHT", r.badge, "LEFT", -GAP, 0)
+    r.spec:SetJustifyH("RIGHT")
+
+    r.name = CreateText(r, GameFontHighlight)
+    r.name:SetPoint("LEFT", r.classIcon, "RIGHT", 4, 0)
+    r.name:SetPoint("RIGHT", r.spec, "LEFT", -4, 0)
+    r.name:SetWordWrap(false)
+
+    r:SetScript("OnClick", function(self, btn)
+      if not self.member then return end
+      if btn == "RightButton" then
+        OpenPlayerContextMenu(self, self.member, slot)
+      else
+        ShowCheckPvP(self.member.name)
+      end
+    end)
+    r:SetScript("OnEnter", function(self)
+      if not self.member then return end
+      self.line:SetAlpha(0.10)
+      local m = self.member
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip_SetTitle(GameTooltip, ns.Display(m.name))
+      local clsSpec = (m.spec ~= "" and (m.spec .. " ") or "") .. ns.ClassName(m.class)
+      GameTooltip_AddColoredDoubleLine(GameTooltip, "Spec and Role",
+        ("%s (%s)"):format(clsSpec, ns.ROLE_NAMES[m.role] or m.role), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+      if (m.level or 0) > 0 then
+        local facts = ("%s %d"):format(LEVEL, m.level)
+        if (m.ilvl or 0) > 0 then facts = facts .. (", %s %d"):format(ITEM_LEVEL_ABBR, m.ilvl) end
+        if (m.rank or 0) > 0 then facts = facts .. (", Rank %d"):format(m.rank) end
+        GameTooltip_AddNormalLine(GameTooltip, facts)
+      end
+      if m.deserterUntil and m.deserterUntil > GetTime() then
+        GameTooltip_AddErrorLine(GameTooltip, ("Deserter: %d min left."):format(math.ceil((m.deserterUntil - GetTime()) / 60)))
+      end
+      GameTooltip_AddInstructionLine(GameTooltip, "Left-click to copy Check PvP link. Right-click for options.")
+      GameTooltip:Show()
+    end)
+    r:SetScript("OnLeave", function(self)
+      self.line:SetAlpha(0)
+      GameTooltip_Hide()
+    end)
+
+    col.rows[i] = r
+  end
+
+  return col
+end
+
+local function BuildActivePane(win, parent)
+  local pane = CreateFrame("Frame", nil, parent)
+  pane:SetAllPoints()
+
+  -- Top session info strip (y = -16, height 24)
+  pane.idText = CreateText(pane, GameFontNormal)
+  pane.idText:SetPoint("TOPLEFT", PADDING, -PADDING - 6)
+
+  pane.copyIdBtn = CreateButton(pane, "Copy ID", 80)
+  pane.copyIdBtn:SetPoint("LEFT", pane.idText, "RIGHT", GAP, 0)
+  pane.copyIdBtn:SetScript("OnClick", ShowCopySessionId)
+  HookTooltip(pane.copyIdBtn, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Copy Session ID")
+    GameTooltip_AddNormalLine(tooltip, "Opens a box to copy the session ID and share it with other party leaders.")
+  end)
+
+  pane.shareChatBtn = CreateButton(pane, "Share Chat", 96)
+  pane.shareChatBtn:SetPoint("LEFT", pane.copyIdBtn, "RIGHT", GAP, 0)
+  pane.shareChatBtn:SetScript("OnClick", function()
+    if ns.sessionChannelFull and ns.session then
+      ns.JoinSessionChannel(ns.session.id)
+    else
+      ns.ShareChannelToParty()
+    end
+  end)
+  HookTooltip(pane.shareChatBtn, function(tooltip)
+    if ns.sessionChannelFull then
+      GameTooltip_SetTitle(tooltip, "Rejoin Session Chat")
+      GameTooltip_AddErrorLine(tooltip, "You have 10 chat channels open, so the session channel could not join.")
+      GameTooltip_AddNormalLine(tooltip, "Leave an unused channel with /leave <name>, then click here to join the session channel.")
+    else
+      GameTooltip_SetTitle(tooltip, "Share Session Chat")
+      GameTooltip_AddNormalLine(tooltip, "Posts the /join command for this session's chat channel in your party chat for players without the addon.")
+    end
+  end)
+
+  pane.syncBtn = CreateButton(pane, "Sync", 64)
+  pane.syncBtn:SetPoint("LEFT", pane.shareChatBtn, "RIGHT", GAP, 0)
+  pane.syncBtn:SetScript("OnClick", function()
+    ns.CalibratePeers(3)
+    UIErrorsFrame:AddMessage("Calibrating peer clocks.", GREEN_FONT_COLOR:GetRGBA())
+  end)
+  HookTooltip(pane.syncBtn, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Sync Clocks")
+    GameTooltip_AddNormalLine(tooltip, "Runs a fresh 3-packet direct whisper clock check against all partner leaders.")
+  end)
+
+  pane.roleDD = CreateDropdown(pane, 112)
+  pane.roleDD:SetPoint("TOPRIGHT", -PADDING, -PADDING)
+  SetupRoleDropdown(pane.roleDD)
+  HookTooltip(pane.roleDD, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Your Role")
+    GameTooltip_AddNormalLine(tooltip, "Updates your role icon on the party cards.")
+  end)
+
+  pane.compFrame = CreateFrame("Frame", nil, pane)
+  pane.compFrame:EnableMouse(true)
+  pane.compFrame:SetHeight(ROW)
+  pane.compFrame:SetPoint("RIGHT", pane.roleDD, "LEFT", -GAP, 0)
+  pane.compFrame:SetWidth(168)
+  pane.compText = CreateText(pane.compFrame, GameFontHighlight)
+  pane.compText:SetAllPoints()
+  pane.compText:SetJustifyH("RIGHT")
+  HookTooltip(pane.compFrame, function(tooltip)
+    local S = ns.session
+    if not S then return end
+    GameTooltip_SetTitle(tooltip, "Session Composition")
+    local summary = ns.SessionSpecSummary(S)
+    GameTooltip_AddNormalLine(tooltip, summary ~= "" and summary or "No players yet.")
+    if ns.lastAttempt and ns.lastAttempt.text then
+      GameTooltip_AddColoredDoubleLine(tooltip, "Last queue", ns.lastAttempt.verdict:upper(), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+      GameTooltip_AddNormalLine(tooltip, ns.lastAttempt.text)
+    end
+  end)
+
+  -- Second line: verdict / countdown / spec summary OR pending kick confirmation (y = -48, height 20)
+  pane.bannerText = CreateText(pane, GameFontHighlight)
+  pane.bannerText:SetPoint("TOPLEFT", PADDING, -48)
+  pane.bannerText:SetPoint("TOPRIGHT", -PADDING, -48)
+  pane.bannerText:SetWordWrap(false)
+
+  pane.kickAccept = CreateButton(pane, "Remove", 96, ROW)
+  pane.kickAccept:SetPoint("TOPRIGHT", -(PADDING + 96 + GAP), -44)
+  pane.kickAccept:SetScript("OnClick", function() ns.ConfirmPendingKick() end)
+  pane.kickAccept:Hide()
+
+  pane.kickDismiss = CreateButton(pane, "Ignore", 96, ROW)
+  pane.kickDismiss:SetPoint("TOPRIGHT", -PADDING, -44)
+  pane.kickDismiss:SetScript("OnClick", function() ns.DismissPendingKick() end)
+  pane.kickDismiss:Hide()
+
+  local topDiv = CreateHorizontalDivider(pane)
+  topDiv:SetPoint("TOPLEFT", PADDING, -70)
+  topDiv:SetPoint("TOPRIGHT", -PADDING, -70)
+
+  -- 3 Party Columns (2 visible in 2x5 mode, 3 visible in 3x5 mode)
+  for k = 1, 3 do
+    partyCols[k] = CreatePartyColumn(pane, k)
+  end
+  for k = 1, 2 do
+    colDividers[k] = CreateVerticalDivider(pane)
+  end
+
+  -- Divider between party grid and Applicants & Waiting List
+  local midDiv = CreateHorizontalDivider(pane)
+  midDiv:SetPoint("TOPLEFT", PADDING, PARTY_TOP - PARTY_H - 4)
+  midDiv:SetPoint("TOPRIGHT", -PADDING, PARTY_TOP - PARTY_H - 4)
+
+  local wlTop = PARTY_TOP - PARTY_H - 12
+  pane.wlTitle = CreateText(pane, GameFontNormal)
+  pane.wlTitle:SetPoint("TOPLEFT", PADDING, wlTop)
+  pane.wlTitle:SetText("Applicants and Waiting List")
+
+  pane.wlHint = CreateText(pane, GameFontDisable)
+  pane.wlHint:SetPoint("TOPRIGHT", -PADDING, wlTop)
+  pane.wlHint:SetJustifyH("RIGHT")
+
+  local wlScroll = CreateFrame("ScrollFrame", nil, pane, "ScrollFrameTemplate")
+  wlScroll:SetPoint("TOPLEFT", PADDING, wlTop - 20)
+  wlScroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), PADDING)
+  wlScroll.ScrollBar:SetHideIfUnscrollable(true)
+  wlScroll.content = CreateFrame("Frame", nil, wlScroll)
+  wlScroll.content:SetSize(CONTENT_W - GUTTER, 1)
+  wlScroll:SetScrollChild(wlScroll.content)
+  pane.wlScroll = wlScroll
+
+  pane.wlEmpty = CreateText(pane, GameFontDisable)
+  pane.wlEmpty:SetPoint("LEFT", wlScroll, "LEFT", 0, 0)
+  pane.wlEmpty:SetPoint("RIGHT", wlScroll, "RIGHT", 0, 0)
+  pane.wlEmpty:SetJustifyH("CENTER")
+  pane.wlEmpty:SetText("No applicants or players on the waiting list.")
+
+  -- Empty state when Active Session tab is clicked with no session yet
+  pane.noSession = CreateText(pane, GameFontDisable)
+  pane.noSession:SetPoint("LEFT", PADDING, 16)
+  pane.noSession:SetPoint("RIGHT", -PADDING, 16)
+  pane.noSession:SetJustifyH("CENTER")
+  pane.noSession:SetText("You are not in an active session yet.")
+
+  pane.browseBtn = CreateButton(pane, "Browse Ongoing Sessions", 192)
+  pane.browseBtn:SetPoint("TOP", pane.noSession, "BOTTOM", 0, -PADDING)
+  pane.browseBtn:SetScript("OnClick", function() ns.SelectTab(1) end)
+
+  -- Bottom bar controls for Active Session (Tab 2)
+  sessionBar.leave = CreateButton(win, "Leave Session", 128)
+  sessionBar.leave:SetPoint("BOTTOMLEFT", LEFT_EDGE, BAR_BORDER + GAP)
+  sessionBar.leave:SetScript("OnClick", function()
+    ns.LeaveSession()
+  end)
+  HookTooltip(sessionBar.leave, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Leave Session")
+    GameTooltip_AddNormalLine(tooltip, "Leaves this session and its session chat channel. Your WoW party stays intact.")
+  end)
+
+  sessionBar.queue = CreateButton(win, "Start Queue", 128)
+  sessionBar.queue:SetPoint("BOTTOMRIGHT", RIGHT_EDGE, BAR_BORDER + GAP)
+  sessionBar.queue:SetScript("OnClick", function()
+    if ns.attempt and not ns.attempt.fired then
+      ns.AbortCountdown("Countdown cancelled.")
+    else
+      ns.StartSyncedQueue()
+    end
+  end)
+  HookTooltip(sessionBar.queue, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, self:GetText())
+    if ns.attempt and not ns.attempt.fired then
+      GameTooltip_AddNormalLine(tooltip, "Cancels the synchronized countdown for every party.")
+    else
+      GameTooltip_AddNormalLine(tooltip, "Calibrates peer clocks over direct whisper, counts down, and queues every party at the same millisecond.")
+      local blocker = ns.QueueBlocker()
+      if blocker then GameTooltip_AddErrorLine(tooltip, blocker) end
+    end
+  end)
+
+  sessionBar.ready = CreateButton(win, READY_CHECK, 112)
+  sessionBar.ready:SetPoint("RIGHT", sessionBar.queue, "LEFT", -GAP, 0)
+  sessionBar.ready:SetScript("OnClick", function() ns.StartReadyCheck() end)
+  HookTooltip(sessionBar.ready, function(tooltip)
+    GameTooltip_SetTitle(tooltip, READY_CHECK)
+    GameTooltip_AddNormalLine(tooltip, "Starts a ready check in your party and prompts the other party leaders to start theirs.")
+  end)
+
+  sessionBar.addBox = CreateHintBox(win, "Add player name", 160)
+  sessionBar.addBox:SetPoint("LEFT", sessionBar.leave, "RIGHT", GAP + 5, 0)
+
+  sessionBar.targetDD = CreateDropdown(win, 96)
+  sessionBar.targetDD:SetPoint("LEFT", sessionBar.addBox, "RIGHT", GAP, 0)
+  sessionBar.targetDD:SetupMenu(function(_, root)
+    local S = ns.session
+    if not S then return end
+    root:CreateRadio("Auto", function() return (S.addTarget or 0) == 0 end, function() S.addTarget = 0; ns.Refresh() end)
+    for k = 1, S.maxParties do
+      root:CreateRadio(("Party %d"):format(k), function() return S.addTarget == k end, function() S.addTarget = k; ns.Refresh() end)
+    end
+  end)
+  HookTooltip(sessionBar.targetDD, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Target Party")
+    GameTooltip_AddNormalLine(tooltip, "Choose which party receives invited players. Auto fills your own party first, then overflows.")
+  end)
+
+  sessionBar.addBtn = CreateButton(win, ADD, 64)
+  sessionBar.addBtn:SetPoint("LEFT", sessionBar.targetDD, "RIGHT", GAP, 0)
+  sessionBar.addBtn:Disable()
+  local function SubmitAddPlayer()
+    local raw = strtrim(sessionBar.addBox:GetText() or "")
+    if raw == "" then return end
+    for token in raw:gmatch("[^,;]+") do
+      ns.InviteToSlot(token, ns.session and ns.session.addTarget or 0)
+    end
+    sessionBar.addBox:SetText("")
+    sessionBar.addBox:ClearFocus()
+  end
+  sessionBar.addBtn:SetScript("OnClick", SubmitAddPlayer)
+  sessionBar.addBox:SetScript("OnEnterPressed", SubmitAddPlayer)
+  sessionBar.addBox:HookScript("OnTextChanged", function(self)
+    sessionBar.addBtn:SetEnabled(strtrim(self:GetText() or "") ~= "")
+  end)
+  HookTooltip(sessionBar.addBtn, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, "Add Player")
+    GameTooltip_AddNormalLine(tooltip, "Invites the typed player into the selected party or forwards the invite to that party's leader.")
+    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, "Type a player name first.") end
+  end)
+
+  -- For non-leaders: message box to chat across all parties in the session channel
+  sessionBar.sayBox = CreateHintBox(win, "Message session chat (all parties)")
+  sessionBar.sayBox:SetPoint("LEFT", sessionBar.leave, "RIGHT", GAP + 5, 0)
+  sessionBar.sayBox:SetPoint("RIGHT", win, "BOTTOMRIGHT", RIGHT_EDGE, BAR_MIDDLE)
+  sessionBar.sayBox:SetMaxBytes(200)
+  sessionBar.sayBox:SetScript("OnEnterPressed", function(self)
+    ns.BroadcastPartyMessage(self:GetText())
     self:SetText("")
     self:ClearFocus()
   end)
-  HookTooltip(bar.say, function(tooltip)
-    GameTooltip_SetTitle(tooltip, "Message All Parties")
-    GameTooltip_AddNormalLine(tooltip, "Each party leader posts it in their party chat, so every player sees it.")
-    GameTooltip_AddInstructionLine(tooltip, "Press Enter to send.")
-  end)
 
-  -- Between the needs and the main button, its art starting 5 left of the box for the cap (InputBoxTemplates.xml:49).
-  bar.note = CreateHintBox(window, "Note, such as your voice chat")
-  bar.note:SetPoint("LEFT", bar.needs, "RIGHT", GAP + 5, 0)
-  bar.note:SetPoint("RIGHT", bar.main, "LEFT", -GAP, 0)
-  bar.note:SetMaxLetters(NOTE_MAX)
-  bar.note:SetScript("OnEnterPressed", EditBox_ClearFocus)
-  bar.note:HookScript("OnEditFocusLost", function(self)
-    if self:GetText() == (ns.form.note or "") then return end
-    ns.form.note = self:GetText()
-    FormChanged()
-  end)
-  HookTooltip(bar.note, function(tooltip)
-    GameTooltip_SetTitle(tooltip, LABEL_NOTE)
-    GameTooltip_AddNormalLine(tooltip, "One line the community sees with your group.")
+  return pane
+end
+
+local function OpenWaitlistContextMenu(owner, entry)
+  local S = ns.session
+  if not (S and entry) then return end
+  MenuUtil.CreateContextMenu(owner, function(_, root)
+    root:CreateTitle(ns.Display(entry.name))
+    if ns.IsPartyLeaderInSession() then
+      for k = 1, S.maxParties do
+        local p = S.parties[k]
+        local canInv = p and p.leader and #(p.members or {}) < ns.PARTY_SIZE
+        local btn = root:CreateButton(("Invite to Party %d"):format(k), function()
+          ns.InviteToSlot(entry.name, k)
+        end)
+        btn:SetEnabled(canInv == true)
+        btn:SetTooltip(function(tooltip)
+          GameTooltip_SetTitle(tooltip, ("Invite to Party %d"):format(k))
+          if canInv then
+            GameTooltip_AddNormalLine(tooltip, ("Invites %s into Party %d."):format(ns.Display(entry.name), k))
+          else
+            GameTooltip_AddErrorLine(tooltip, not (p and p.leader) and "This party slot has no leader yet." or "This party is full.")
+          end
+        end)
+      end
+      root:CreateDivider()
+    end
+    root:CreateButton("Copy Check PvP Link", function() ShowCheckPvP(entry.name) end)
+    if ns.IsPartyLeaderInSession() then
+      root:CreateButton("Remove from Waiting List", function() ns.RemoveFromWaitlist(entry.name) end)
+    end
   end)
 end
 
-local function Build()
-  window = CreateWindow("CleanPvPQueueFrame", ns.title, ns.ICON, WIDTH, HEIGHT, ns.db.position)
-  ns.window = window
+local function AcquireWaitRow(index)
+  if waitRows[index] then return waitRows[index] end
+  local r = CreateFrame("Button", nil, activePane.wlScroll.content)
+  r:SetHeight(PLAYER_H)
+  r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+  r.line = CreateHoverLine(r)
+  r:SetScript("OnEnter", function(self)
+    self.line:SetAlpha(0.10)
+    if not self.entry then return end
+    local w = self.entry
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip_SetTitle(GameTooltip, ns.Display(w.name))
+    GameTooltip_AddNormalLine(GameTooltip, ("%s %s (%s)"):format(w.spec ~= "" and w.spec or "", ns.ClassName(w.class), ns.ROLE_NAMES[w.role] or w.role))
+    if w.note and w.note ~= "" then GameTooltip_AddNormalLine(GameTooltip, w.note) end
+    GameTooltip_AddInstructionLine(GameTooltip, "Left-click to copy Check PvP link. Right-click to pick a party.")
+    GameTooltip:Show()
+  end)
+  r:SetScript("OnLeave", function(self)
+    self.line:SetAlpha(0)
+    GameTooltip_Hide()
+  end)
+  r:SetScript("OnClick", function(self, btn)
+    if not self.entry then return end
+    if btn == "RightButton" then
+      OpenWaitlistContextMenu(self, self.entry)
+    else
+      ShowCheckPvP(self.entry.name)
+    end
+  end)
 
-  heading = CreateText(window, GameFontNormal)
-  heading:SetPoint("LEFT", window, "TOPLEFT", TITLE_LEFT, ATTIC_MIDDLE + GAP)
-  heading:SetPoint("RIGHT", window, "TOPRIGHT", RIGHT, ATTIC_MIDDLE + GAP)
-  heading:SetWordWrap(false)
-  body = CreateText(window)
-  body:SetPoint("LEFT", window, "TOPLEFT", TITLE_LEFT, ATTIC_MIDDLE - GAP)
-  body:SetPoint("RIGHT", window, "TOPRIGHT", RIGHT, ATTIC_MIDDLE - GAP)
-  body:SetWordWrap(false)
+  r.roleIcon = r:CreateTexture(nil, "ARTWORK")
+  r.roleIcon:SetSize(16, 16)
+  r.roleIcon:SetPoint("LEFT", 2, 0)
 
-  scroll = CreateFrame("ScrollFrame", nil, window.Inset, "ScrollFrameTemplate")
-  scroll:SetPoint("TOPLEFT", PADDING, -PADDING)
-  scroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), PADDING)
-  scroll.ScrollBar:SetHideIfUnscrollable(true)
-  scroll.content = CreateFrame("Frame", nil, scroll)
-  scroll.content:SetSize(CONTENT_W - GUTTER, 1)
-  scroll:SetScrollChild(scroll.content)
+  r.classIcon = r:CreateTexture(nil, "ARTWORK")
+  r.classIcon:SetSize(16, 16)
+  r.classIcon:SetPoint("LEFT", r.roleIcon, "RIGHT", 4, 0)
 
-  empty = CreateText(window.Inset, GameFontDisable)
-  empty:SetPoint("LEFT", PADDING, 0)
-  empty:SetPoint("RIGHT", -PADDING, 0)
-  empty:SetJustifyH("CENTER")
+  r.removeBtn = CreateFrame("Button", nil, r, "UIPanelCloseButtonNoScripts")
+  r.removeBtn:SetSize(PLAYER_H, PLAYER_H)
+  r.removeBtn:SetPoint("RIGHT", 0, 0)
+  HookTooltip(r.removeBtn, function(tooltip)
+    GameTooltip_SetTitle(tooltip, REMOVE)
+    GameTooltip_AddNormalLine(tooltip, "Removes this player from the waiting list.")
+  end)
 
-  BuildJoin()
-  BuildBar()
-  bar.size:GenerateMenu() -- shows the preselected size before the menu first opens
-  window:SetScript("OnShow", ns.UpdateWindow)
+  r.inviteBtn = CreateButton(r, "Invite", 128, PLAYER_H)
+  r.inviteBtn:SetPoint("RIGHT", r.removeBtn, "LEFT", -GAP, 0)
+  HookTooltip(r.inviteBtn, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, self:GetText())
+    GameTooltip_AddNormalLine(tooltip, "Invites this player into the selected party, or into the first party with room when set to Auto.")
+    GameTooltip_AddInstructionLine(tooltip, "Right-click the row to choose a specific party.")
+    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, "All parties in this session are full.") end
+  end)
+
+  r.info = CreateText(r, GameFontDisable)
+  r.info:SetPoint("RIGHT", r.inviteBtn, "LEFT", -GAP, 0)
+  r.info:SetJustifyH("RIGHT")
+
+  r.name = CreateText(r, GameFontHighlight)
+  r.name:SetPoint("LEFT", r.classIcon, "RIGHT", 4, 0)
+  r.name:SetPoint("RIGHT", r.info, "LEFT", -GAP, 0)
+  r.name:SetWordWrap(false)
+
+  waitRows[index] = r
+  return r
+end
+
+local function PartyStatusText(S, slot, p)
+  local go = ns.attempt
+  if go and go.c[slot] then
+    return GREEN_FONT_COLOR:WrapTextInColorCode(("Pop %+.2fs"):format(go.c[slot]))
+  elseif go and go.q[slot] then
+    return NORMAL_FONT_COLOR:WrapTextInColorCode(("Queued %+.0f ms"):format(go.q[slot] * 1000))
+  elseif go and not go.fired and p and p.leader then
+    if go.armed and go.armed[slot] then
+      return GREEN_FONT_COLOR:WrapTextInColorCode("Armed")
+    end
+    return YELLOW_FONT_COLOR:WrapTextInColorCode("Confirming")
+  end
+  if not (p and p.leader) then return GRAY_FONT_COLOR:WrapTextInColorCode("Open party slot") end
+  if p.inRaid then return RED_FONT_COLOR:WrapTextInColorCode("Still a raid") end
+  local npc = (slot == S.mySlot) and select(1, ns.GetLocalBattlemaster()) or (p.bmNpc or "")
+  local bg = (slot == S.mySlot) and select(2, ns.GetLocalBattlemaster()) or (p.bmBg or (npc ~= "" and ns.db.battlemasters[npc]) or "")
+  if npc == "" then
+    return GRAY_FONT_COLOR:WrapTextInColorCode("Not at battlemaster")
+  elseif bg ~= "" and S.bg and bg ~= S.bg then
+    return RED_FONT_COLOR:WrapTextInColorCode("Wrong battleground: " .. bg)
+  elseif bg ~= "" then
+    return GREEN_FONT_COLOR:WrapTextInColorCode("At " .. bg)
+  else
+    return GREEN_FONT_COLOR:WrapTextInColorCode("At battlemaster")
+  end
+end
+
+local function FormatCheckItem(ok, label)
+  local col = ok and GREEN_FONT_COLOR or RED_FONT_COLOR
+  return (ok and OK_MARK or BAD_MARK) .. " " .. col:WrapTextInColorCode(label)
+end
+
+local function RefreshActivePane()
+  local S = ns.session
+  local hasSession = S ~= nil
+
+  activePane.noSession:SetShown(not hasSession)
+  activePane.browseBtn:SetShown(not hasSession)
+  activePane.idText:SetShown(hasSession)
+  activePane.copyIdBtn:SetShown(hasSession)
+  activePane.shareChatBtn:SetShown(hasSession)
+  activePane.syncBtn:SetShown(hasSession and ns.IsPartyLeaderInSession())
+  activePane.roleDD:SetShown(hasSession)
+  activePane.compFrame:SetShown(hasSession)
+  activePane.bannerText:SetShown(hasSession)
+  activePane.wlTitle:SetShown(hasSession)
+  activePane.wlHint:SetShown(hasSession)
+  activePane.wlScroll:SetShown(hasSession)
+  activePane.wlEmpty:SetShown(false)
+  activePane.kickAccept:Hide()
+  activePane.kickDismiss:Hide()
+
+  if not hasSession then
+    for k = 1, 3 do partyCols[k]:Hide() end
+    for k = 1, 2 do colDividers[k]:Hide() end
+    return
+  end
+
+  activePane.shareChatBtn:SetText(ns.sessionChannelFull and "Rejoin Chat" or "Share Chat")
+
+  local pCnt, plyrCnt, t, h, d = ns.SessionCounts(S)
+  activePane.idText:SetText(("%s (%dx5)"):format(S.id, S.maxParties))
+  activePane.compText:SetText(("%s %d  %s %d  %s %d   (%d/%d)"):format(
+    ns.RoleIconMarkup("TANK", 14), t,
+    ns.RoleIconMarkup("HEALER", 14), h,
+    ns.RoleIconMarkup("DAMAGER", 14), d,
+    plyrCnt, S.maxParties * ns.PARTY_SIZE))
+  activePane.roleDD:GenerateMenu()
+
+  -- Banner: pending kick OR in BG OR verdict/countdown OR live Pre-Flight Readiness Checklist
+  local kick = ns.GetPendingKick()
+  local go = ns.attempt
+  if kick then
+    activePane.bannerText:SetText(YELLOW_FONT_COLOR:WrapTextInColorCode(("%s asks to remove %s from Party %d."):format(
+      ns.Display(kick.from), ns.Display(kick.target), S.mySlot or 1)))
+    activePane.kickAccept:Show()
+    activePane.kickDismiss:Show()
+  elseif S.inBattle then
+    activePane.bannerText:SetText(GREEN_FONT_COLOR:WrapTextInColorCode(S.insideSummary or "In battleground. Counting who made it in."))
+  elseif go and go.text then
+    local col = go.verdict == "yes" and GREEN_FONT_COLOR or go.verdict == "no" and RED_FONT_COLOR
+      or go.verdict == "queued" and NORMAL_FONT_COLOR or YELLOW_FONT_COLOR
+    activePane.bannerText:SetText(col:WrapTextInColorCode(go.text))
+  elseif go and not go.fired then
+    local left = math.max(1, math.ceil(go.localTarget - GetTimePreciseSec()))
+    local armedN, totalN = 0, 0
+    for k = 1, S.maxParties do
+      if S.parties[k] and S.parties[k].leader then
+        totalN = totalN + 1
+        if go.armed and go.armed[k] then armedN = armedN + 1 end
+      end
+    end
+    activePane.bannerText:SetText(NORMAL_FONT_COLOR:WrapTextInColorCode(("Queueing in %d seconds. %d of %d parties armed. Keep the battlemaster open."):format(
+      left, armedN, totalN)))
+  else
+    local chk = ns.GetReadinessChecks()
+    if chk then
+      local line = table.concat({
+        FormatCheckItem(chk.partiesOk, chk.partiesLabel),
+        FormatCheckItem(chk.clocksOk, chk.clocksLabel),
+        FormatCheckItem(chk.bmOk, chk.bmLabel),
+        FormatCheckItem(chk.healthOk, chk.healthLabel),
+      }, "     ")
+      activePane.bannerText:SetText(line)
+    else
+      activePane.bannerText:SetText("Waiting for players.")
+    end
+  end
+
+  -- Layout 2 equal columns (2x5) or 3 equal columns (3x5) with vertical dividers in the 8 px gaps
+  local nCols = S.maxParties
+  local colW = (nCols == 2) and COL_W_2 or COL_W_3
+  local now = GetTime()
+
+  for k = 1, 3 do
+    local col = partyCols[k]
+    if k <= nCols then
+      local x = (k - 1) * (colW + GAP)
+      col:ClearAllPoints()
+      col:SetPoint("TOPLEFT", x, PARTY_TOP)
+      col:SetSize(colW, PARTY_H)
+      col:Show()
+
+      local p = S.parties[k]
+      local members = p and p.members or {}
+      local isTarget = (S.addTarget == k)
+      col.hdr.selected:SetShown(isTarget)
+      col.hdr.targetTick:SetShown(isTarget)
+      if p and p.leader then
+        local ldrClass = members[1] and members[1].class or nil
+        col.hdr.title:SetText(("Party %d: %s"):format(k, ns.ClassColored(ldrClass, ns.Display(p.leader))))
+        local countCol = #members >= ns.PARTY_SIZE and GREEN_FONT_COLOR or HIGHLIGHT_FONT_COLOR
+        col.hdr.count:SetText(countCol:WrapTextInColorCode(("%d/%d"):format(#members, ns.PARTY_SIZE)))
+        col.syncText:SetText(ns.PeerSyncLabel(p.leader))
+      else
+        col.hdr.title:SetText(GRAY_FONT_COLOR:WrapTextInColorCode(("Party %d: Open"):format(k)))
+        col.hdr.count:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("0/5"))
+        col.syncText:SetText("")
+      end
+      col.statusText:SetText(PartyStatusText(S, k, p))
+
+      for i = 1, ns.PARTY_SIZE do
+        local r = col.rows[i]
+        local m = members[i]
+        r.member = m
+        if m then
+          r.roleIcon:SetAtlas(ns.RoleIconAtlas(m.role))
+          r.roleIcon:Show()
+          local rcAtlas = m.ready and READY_MARKS[m.ready]
+          local clsAtlas = rcAtlas or ns.ClassIconAtlas(m.class)
+          if clsAtlas then
+            r.classIcon:SetAtlas(clsAtlas)
+            r.classIcon:Show()
+          else
+            r.classIcon:Hide()
+          end
+          local disp = ns.Display(m.name)
+          local colored = m.online == false and GRAY_FONT_COLOR:WrapTextInColorCode(disp) or ns.ClassColored(m.class, disp)
+          r.name:SetText(i == 1 and (colored .. LEADER_CROWN) or colored)
+          r.spec:SetText(ns.ShortSpec(m.spec))
+          if m.deserterUntil and m.deserterUntil > now then
+            r.badge:SetText(RED_FONT_COLOR:WrapTextInColorCode("Deserter"))
+          elseif m.online == false then
+            r.badge:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Offline"))
+          elseif m.afk then
+            r.badge:SetText(YELLOW_FONT_COLOR:WrapTextInColorCode("AFK"))
+          elseif (m.ilvl or 0) > 0 then
+            r.badge:SetText(GRAY_FONT_COLOR:WrapTextInColorCode(tostring(m.ilvl)))
+          else
+            r.badge:SetText("")
+          end
+        else
+          r.roleIcon:Hide()
+          r.classIcon:Hide()
+          r.spec:SetText("")
+          r.badge:SetText("")
+          if i == 1 and not (p and p.leader) then
+            r.name:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Share session ID for a party leader"))
+          else
+            r.name:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Open slot"))
+          end
+        end
+      end
+    else
+      col:Hide()
+    end
+  end
+
+  for k = 1, 2 do
+    local div = colDividers[k]
+    if k < nCols then
+      local dx = k * colW + (k - 1) * GAP + (GAP / 2) - 1
+      div:ClearAllPoints()
+      div:SetPoint("TOPLEFT", dx, PARTY_TOP)
+      div:SetHeight(PARTY_H)
+      div:Show()
+    else
+      div:Hide()
+    end
+  end
+
+  -- Applicants & Waiting List
+  local wl = S.waitlist or {}
+  local isLeader = ns.IsPartyLeaderInSession()
+  activePane.wlTitle:SetText(#wl > 0 and ("Applicants and Waiting List (%d)"):format(#wl) or "Applicants and Waiting List")
+  activePane.wlEmpty:SetShown(#wl == 0)
+
+  local myWaitPos
+  for idx, w in ipairs(wl) do
+    if w.name == ns.me then myWaitPos = idx; break end
+  end
+  if myWaitPos then
+    activePane.wlHint:SetText(("You are number %d in line."):format(myWaitPos))
+  elseif isLeader then
+    activePane.wlHint:SetText("Click Invite or right-click a player to pick a party.")
+  else
+    activePane.wlHint:SetText("First come, first served.")
+  end
+
+  local wy = -2
+  local targetSlot = S.addTarget or 0
+  local hasAnyRoom = false
+  for k = 1, nCols do
+    local p = S.parties[k]
+    if p and p.leader and #(p.members or {}) < ns.PARTY_SIZE then hasAnyRoom = true; break end
+  end
+  local inviteLabel = targetSlot > 0 and ("Invite Party %d"):format(targetSlot) or "Invite"
+  local canInviteTarget = hasAnyRoom
+  if targetSlot > 0 then
+    local tp = S.parties[targetSlot]
+    canInviteTarget = tp and tp.leader and #(tp.members or {}) < ns.PARTY_SIZE or false
+  end
+
+  for idx, w in ipairs(wl) do
+    local r = AcquireWaitRow(idx)
+    r.entry = w
+    r:ClearAllPoints()
+    r:SetPoint("TOPLEFT", 0, wy)
+    r:SetPoint("TOPRIGHT", 0, wy)
+
+    r.roleIcon:SetAtlas(ns.RoleIconAtlas(w.role))
+    local clsAtlas = ns.ClassIconAtlas(w.class)
+    if clsAtlas then r.classIcon:SetAtlas(clsAtlas); r.classIcon:Show() else r.classIcon:Hide() end
+
+    local specStr = ns.ShortSpec(w.spec)
+    local tag = specStr ~= "" and (", " .. specStr) or ""
+    r.name:SetText(("%d. %s%s"):format(idx, ns.ClassColored(w.class, ns.Display(w.name)), tag))
+
+    local waitedMin = math.floor((now - (w.since or now)) / 60)
+    local infoParts = {}
+    if (w.ilvl or 0) > 0 then infoParts[#infoParts + 1] = ("%s %d"):format(ITEM_LEVEL_ABBR, w.ilvl) end
+    if (w.rank or 0) > 0 then infoParts[#infoParts + 1] = ("Rank %d"):format(w.rank) end
+    infoParts[#infoParts + 1] = waitedMin > 0 and ("%d min"):format(waitedMin) or "Just now"
+    if w.note and w.note ~= "" then infoParts[#infoParts + 1] = w.note end
+    r.info:SetText(table.concat(infoParts, ", "))
+
+    r.removeBtn:SetShown(isLeader or w.name == ns.me)
+    r.removeBtn:SetScript("OnClick", function()
+      if w.name == ns.me and not isLeader then
+        ns.LeaveSession()
+      else
+        ns.RemoveFromWaitlist(w.name)
+      end
+    end)
+
+    r.inviteBtn:SetShown(isLeader)
+    if isLeader then
+      r.inviteBtn:SetText(inviteLabel)
+      r.inviteBtn:SetEnabled(canInviteTarget == true)
+      r.inviteBtn:SetScript("OnClick", function() ns.InviteToSlot(w.name, targetSlot) end)
+    end
+
+    r:Show()
+    wy = wy - PLAYER_H - ROW_SPACING
+  end
+  for i = #wl + 1, #waitRows do waitRows[i]:Hide() end
+  activePane.wlScroll.content:SetHeight(math.max(1, -wy))
+  sessionBar.targetDD:GenerateMenu()
+end
+
+-- Tab Switching & Bottom Bar Layout ------------------------------------------------------------------------------
+
+local function UpdateBottomBar()
+  local onSessions = (activeTab == 1)
+  local S = ns.session
+  local onActive = (activeTab == 2) and S ~= nil
+  local isLeader = onActive and ns.IsPartyLeaderInSession()
+
+  lobbyBar.bg:SetShown(onSessions)
+  lobbyBar.setup:SetShown(onSessions)
+  lobbyBar.priv:SetShown(onSessions)
+  lobbyBar.note:SetShown(onSessions)
+  lobbyBar.create:SetShown(onSessions)
+
+  sessionBar.leave:SetShown(onActive)
+  sessionBar.leave:SetText("Leave Session")
+
+  sessionBar.addBox:SetShown(isLeader)
+  sessionBar.targetDD:SetShown(isLeader)
+  sessionBar.addBtn:SetShown(isLeader)
+  sessionBar.ready:SetShown(isLeader)
+  sessionBar.queue:SetShown(isLeader)
+  sessionBar.sayBox:SetShown(onActive and not isLeader)
+
+  if isLeader then
+    local counting = ns.attempt and not ns.attempt.fired
+    sessionBar.queue:SetText(counting and "Cancel Queue" or "Start Queue")
+    sessionBar.queue:SetEnabled(counting or ns.QueueBlocker() == nil)
+    sessionBar.ready:SetEnabled(not (S and S.inBattle))
+  end
+end
+
+function ns.SelectTab(id)
+  activeTab = id
+  if not (window and sessionsPane and activePane) then return end
+  PanelTemplates_SetTab(window, id)
+  sessionsPane:SetShown(id == 1)
+  activePane:SetShown(id == 2)
+  ns.UpdateWindow()
+end
+
+function ns.UpdateWindow()
+  if not (window and sessionsPane and activePane) then return end
+  window:SetTitle(ns.title)
+
+  -- Attic right-side live channel / connection status
+  local S = ns.session
+  if S then
+    local num = ns.GetSessionChannelNumber()
+    if num > 0 then
+      atticStatus:SetText(GREEN_FONT_COLOR:WrapTextInColorCode(("Session Chat: /%d %s"):format(num, S.channel)))
+    elseif ns.sessionChannelFull then
+      atticStatus:SetText(RED_FONT_COLOR:WrapTextInColorCode("Session Chat blocked (10/10 channels full)"))
+    else
+      atticStatus:SetText(NORMAL_FONT_COLOR:WrapTextInColorCode(("Session Chat: /join %s"):format(S.channel or "")))
+    end
+  elseif ns.lobbyReady then
+    atticStatus:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Connected to CPQ session directory"))
+  else
+    atticStatus:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Connecting to CPQ channel..."))
+  end
+
+  if activeTab == 1 then
+    RefreshSessionsPane()
+  else
+    RefreshActivePane()
+  end
+  UpdateBottomBar()
+end
+
+-- Build Main Window ----------------------------------------------------------------------------------------------
+
+local function BuildWindow()
+  local frame = CreateFrame("Frame", "CleanPvPQueueFrame", UIParent, "ButtonFrameTemplate")
+  frame:SetSize(WIDTH, HEIGHT)
+  FrameTemplate_SetButtonBarHeight(frame, BAR_H)
+  frame.Inset.Bg:Hide()
+  frame.Inset.NineSlice:Hide()
+  local bg = CreateFrame("Frame", nil, frame, "CollectionsBackgroundTemplate")
+  bg:ClearAllPoints()
+  bg:SetAllPoints(frame.Inset)
+  for _, corner in ipairs(BACKGROUND_CORNERS) do bg[corner]:Hide() end
+  frame:SetTitle(ns.title)
+  frame:SetPortraitToAsset(ns.ICON)
+  frame.onCloseCallback = function()
+    frame:Hide()
+    return false
+  end
+  MakeMovable(frame, "CleanPvPQueueFrame", "HIGH", ns.db.position)
+
+  -- Top Tabs (Blizzard_MacroUI.xml:183-185: 51 in from left, -28 from top, chained 3 apart)
+  tab1 = CreateFrame("Button", "CleanPvPQueueFrameTab1", frame, "PanelTopTabButtonTemplate")
+  tab1:SetID(1)
+  tab1:SetText("Sessions")
+  tab1:SetPoint("TOPLEFT", 51, -28)
+  tab1:SetScript("OnClick", function()
+    PlaySound(SOUNDKIT.IG_CHARACTER_INFO_TAB)
+    ns.SelectTab(1)
+  end)
+
+  tab2 = CreateFrame("Button", "CleanPvPQueueFrameTab2", frame, "PanelTopTabButtonTemplate")
+  tab2:SetID(2)
+  tab2:SetText("Active Session")
+  tab2:SetPoint("LEFT", tab1, "RIGHT", 3, 0)
+  tab2:SetScript("OnClick", function()
+    PlaySound(SOUNDKIT.IG_CHARACTER_INFO_TAB)
+    ns.SelectTab(2)
+  end)
+
+  PanelTemplates_SetNumTabs(frame, 2)
+  PanelTemplates_TabResize(tab1, 0)
+  PanelTemplates_TabResize(tab2, 0)
+
+  atticStatus = CreateText(frame, GameFontHighlight)
+  atticStatus:SetPoint("LEFT", tab2, "RIGHT", PADDING, 0)
+  atticStatus:SetPoint("RIGHT", frame, "TOPRIGHT", RIGHT_EDGE, -44)
+  atticStatus:SetJustifyH("RIGHT")
+  atticStatus:SetWordWrap(false)
+
+  sessionsPane = BuildSessionsPane(frame, frame.Inset)
+  activePane = BuildActivePane(frame, frame.Inset)
+  window, ns.window = frame, frame
+
+  activeTab = ns.session and 2 or 1
+  PanelTemplates_SetTab(frame, activeTab)
+  sessionsPane:SetShown(activeTab == 1)
+  activePane:SetShown(activeTab == 2)
+
+  frame:SetScript("OnShow", ns.UpdateWindow)
 end
 
 function ns.Toggle()
-  if not window then Build() end
+  if not window then BuildWindow() end
   window:SetShown(not window:IsShown())
 end
 
--- Brings the window up at a step that needs the player: the parties, the countdown and the verdict.
 function ns.Open()
-  if not window then Build() end
+  if not window then BuildWindow() end
   window:Show()
+  ns.UpdateWindow()
 end
