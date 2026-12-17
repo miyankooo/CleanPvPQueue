@@ -2,7 +2,7 @@
 ## Title: Clean PvP Queue
 ## Notes: Session-based 2x5 and 3x5 battleground premades with synchronized queueing, dedicated session chat, role and spec tracking, and waiting lists.
 ## Author: miyanko
-## Version: 1.0.0
+## Version: 1.1.0
 ## Category: PvP
 ## IconTexture: 2565243
 ## SavedVariables: CleanPvPQueueDB

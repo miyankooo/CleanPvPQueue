@@ -1,8 +1,8 @@
 local addonName, ns = ...
 
 -- Clean PvP Queue core: names, secret-value guards, Forever spec/role/iLvl/rank detection,
--- lobby and per-session chat channels, direct priority whisper transport, slash commands,
--- and minimap launcher. Verified on Forever 1.60.1 (UI build 71346, resources build 71139).
+-- lobby and per-session chat channels, direct priority whisper transport, the community gate,
+-- slash commands, and minimap launcher. Verified on Forever 1.60.1 (UI build 71346, resources build 71139).
 
 local PREFIX = "CleanPvPQueue"
 local LOBBY_CHANNEL = "CPQ"
@@ -10,12 +10,19 @@ local CHANNEL_MAX_LEN = 31 -- CreateChannelPopupEditBoxTemplate letters="31"
 local INSPECT_INTERVAL = 1.25
 local INSPECT_TTL = 180
 local QUEUE_DRAIN_INTERVAL = 0.06
+local REQUEST_LIFE, ASK_AGAIN = 900, 60 -- seconds an officer ignores a repeated join request, and until a player may ask again
 
 ns.PREFIX = PREFIX
 ns.LOBBY_CHANNEL = LOBBY_CHANNEL
 ns.title = C_AddOns.GetAddOnMetadata(addonName, "Title") or "Clean PvP Queue"
 ns.VERSION = C_AddOns.GetAddOnMetadata(addonName, "Version") or "1.0.0"
 ns.ICON = 2565243 -- interface/icons/ui_alliance_7legionmedal.blp
+
+-- The club ID keys the gate, the same for every member, so a look-alike community named Clean PvP never counts.
+ns.COMMUNITY = "Clean PvP"
+ns.CLUB_ID = "217005992"
+ns.DISCORD = "discord.gg/4y4HVYP2dB"
+ns.member = nil -- true or false once the clubs are read, nil before
 
 ns.ROLES = { "TANK", "HEALER", "DAMAGER" }
 ns.ROLE_NAMES = { TANK = TANK, HEALER = HEALER, DAMAGER = DAMAGER }
@@ -451,12 +458,25 @@ local function EnsureChannelAtEnd(chanName)
   end
 end
 
+local function SendAsk()
+  ns.SendLobby("Y", "Y", ns.class, UnitLevel("player"))
+end
+
+-- Members ask for running sessions, a player outside the community repeats the join request.
+local function LobbyReady()
+  if ns.member then
+    if ns.OnLobbyReady then ns.OnLobbyReady() end
+  elseif ns.db.asked then
+    SendAsk()
+  end
+end
+
 function ns.JoinLobbyChannel()
   if C_ChatInfo.InChatMessagingLockdown() then return end
   if ChannelNumber(LOBBY_CHANNEL) > 0 then
     EnsureChannelAtEnd(LOBBY_CHANNEL)
     ns.lobbyReady = true
-    if ns.OnLobbyReady then ns.OnLobbyReady() end
+    LobbyReady()
     return
   end
   JoinTemporaryChannel(LOBBY_CHANNEL)
@@ -672,6 +692,100 @@ function ns.Refresh()
   end
 end
 
+-- Community gate (C_Club checked on build 71427) ------------------------------------------------------------------
+
+local clubId -- the community's club ID while the player is a member
+local channelsDue, featuresStarted, warned = false, false, false
+local requests = {} -- name -> GetTime() an officer last heard their join request
+
+-- The community's club ID, false when the player isn't in it, or nil while the clubs can't be read: before they
+-- load (RequiresClubsInitialized) or in a chat lockdown (SecretInChatMessagingLockdown).
+local function FindCommunity()
+  if C_ChatInfo.InChatMessagingLockdown() then return nil end
+  local clubs = C_Club.GetSubscribedClubs()
+  if not clubs or not ns.CanAccess(clubs) then return nil end
+  for _, club in ipairs(clubs) do
+    if tostring(club.clubId) == ns.CLUB_ID then return club.clubId end
+  end
+  return false
+end
+
+-- Whether this member may hand out the community's invite link, as its owner, leaders and moderators can.
+local function CanInvite()
+  local privileges = clubId and C_Club.GetClubPrivileges(clubId)
+  return privileges and privileges.canGetTicket == true
+end
+
+-- Asks the community's officers for an invite on the lobby channel. It repeats at every login until the player is in.
+function ns.AskToJoin()
+  ns.db.asked, ns.askedAt = true, GetTime()
+  ns.JoinLobbyChannel()
+  C_Timer.After(ASK_AGAIN, ns.Refresh)
+  ns.Refresh()
+end
+
+function ns.CanAskAgain()
+  return GetTime() - (ns.askedAt or -ASK_AGAIN) >= ASK_AGAIN
+end
+
+-- Tells an officer once per REQUEST_LIFE, with a Send Invite link, since addon code can't send a community invite.
+local function OnJoinRequest(sender, class, level)
+  if not ns.member or not CanInvite() then return end
+  if requests[sender] and GetTime() - requests[sender] < REQUEST_LIFE then return end
+  requests[sender] = GetTime()
+  C_Club.RequestTickets(clubId)
+  local who = GetPlayerLink(sender, "[" .. ns.ClassColored(class, ns.Display(sender)) .. "]")
+  local invite = NORMAL_FONT_COLOR:WrapTextInColorCode(LinkUtil.FormatLink(LinkTypes.AddOn, "[Send Invite]", addonName, "invite", sender))
+  ns.Print(("%s, level %d, asks to join the %s community. %s"):format(who, tonumber(level) or 0, ns.COMMUNITY, invite))
+  PlaySound(SOUNDKIT.UI_GROUP_FINDER_RECEIVE_APPLICATION)
+end
+
+-- Whispers the community's first invite link, as its Link to Chat builds it (CommunitiesTicketManagerDialog.lua:514-523).
+function ns.SendInvite(name)
+  local ticket = clubId and C_Club.GetTickets(clubId)[1]
+  if not ticket then
+    return UIErrorsFrame:AddExternalErrorMessage("Create an invite link in the community's Invite Members window first.")
+  end
+  if C_ChatInfo.InChatMessagingLockdown() then
+    return UIErrorsFrame:AddExternalErrorMessage("Chat is restricted here. Send the invite later.")
+  end
+  C_ChatInfo.SendChatMessage(("Your invite to %s: %s"):format(ns.COMMUNITY,
+    GetClubTicketLink(ticket.ticketId, ns.COMMUNITY, Enum.ClubType.Character)), "WHISPER", nil, name)
+end
+
+EventRegistry:RegisterCallback("SetItemRef", function(_, link)
+  local linkType, addon, action, name = strsplit(":", link)
+  if linkType == "addon" and addon == addonName and action == "invite" and name then ns.SendInvite(name) end
+end)
+
+-- Reads membership once the clubs load, and again when the player joins a community, so joining from the invite
+-- starts the addon without a /reload. Nothing joins a channel or restores a session before the player is a member.
+local function StartCommunity()
+  if not ns.member then
+    local found = FindCommunity()
+    if found == nil then return end
+    ns.member, clubId = found ~= false, found or nil
+    if ns.member then
+      ns.db.asked = nil
+      if CanInvite() then C_Club.RequestTickets(clubId) end
+    elseif not warned then
+      warned = true
+      ns.Print(("You are not in the %s community yet. Type /cpq and press Ask to Join, or find us on Discord: %s.")
+        :format(ns.COMMUNITY, ns.DISCORD))
+    end
+    ns.Refresh()
+  end
+  if not channelsDue then return end
+  if ns.member then
+    if featuresStarted then return end
+    featuresStarted = true
+    ns.JoinLobbyChannel()
+    if ns.RestoreSavedSession then ns.RestoreSavedSession() end
+  elseif ns.db.asked then
+    ns.JoinLobbyChannel()
+  end
+end
+
 -- Events ---------------------------------------------------------------------------------------------------------
 
 local events = CreateFrame("Frame")
@@ -682,7 +796,10 @@ events:SetScript("OnEvent", function(self, event, ...)
     if C_ChatInfo.InChatMessagingLockdown() or prefix ~= PREFIX then return end
     sender = ns.Canonical(sender)
     if sender == "" or sender == ns.me then return end
-    if ns.OnAddonMessage then
+    local kind, class, level = strsplit("\t", text)
+    if kind == "Y" then
+      OnJoinRequest(sender, class, level)
+    elseif ns.member and ns.OnAddonMessage then
       ns.OnAddonMessage(distribution, sender, strsplit("\t", text))
     end
   elseif event == "CHAT_MSG_CHANNEL_NOTICE" then
@@ -693,7 +810,7 @@ events:SetScript("OnEvent", function(self, event, ...)
       if ChannelNumber(LOBBY_CHANNEL) > 0 then
         EnsureChannelAtEnd(LOBBY_CHANNEL)
         ns.lobbyReady = true
-        if ns.OnLobbyReady then ns.OnLobbyReady() end
+        LobbyReady()
       else
         ns.lobbyReady = false
       end
@@ -711,6 +828,8 @@ events:SetScript("OnEvent", function(self, event, ...)
       if ChannelNumber(LOBBY_CHANNEL) > 0 then EnsureChannelAtEnd(LOBBY_CHANNEL) end
       if ns.sessionChannel and ChannelNumber(ns.sessionChannel) > 0 then EnsureChannelAtEnd(ns.sessionChannel) end
     end
+  elseif event == "INITIAL_CLUBS_LOADED" or event == "CLUB_ADDED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
+    StartCommunity()
   elseif event == "INSPECT_READY" then
     OnInspectReady(...)
   elseif event == "TRAIT_CONFIG_UPDATED" or event == "PLAYER_EQUIPMENT_CHANGED" then
@@ -738,7 +857,11 @@ EventUtil.ContinueOnPlayerLogin(function()
   events:RegisterEvent("INSPECT_READY")
   events:RegisterEvent("TRAIT_CONFIG_UPDATED")
   events:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
+  events:RegisterEvent("INITIAL_CLUBS_LOADED")
+  events:RegisterEvent("CLUB_ADDED")
+  events:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
   ns.SetupLauncher()
+  StartCommunity()
   -- Wait for Blizzard's default zone and permanent channels (/1..N) to load first so CPQ joins at the end.
   local loginAttempts = 0
   local function DeferredChannelStartup()
@@ -747,8 +870,8 @@ EventUtil.ContinueOnPlayerLogin(function()
       C_Timer.After(2.0, DeferredChannelStartup)
       return
     end
-    ns.JoinLobbyChannel()
-    if ns.RestoreSavedSession then ns.RestoreSavedSession() end
+    channelsDue = true
+    StartCommunity()
   end
   C_Timer.After(6.0, DeferredChannelStartup)
 end)

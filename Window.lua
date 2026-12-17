@@ -42,7 +42,7 @@ local BAD_MARK = CreateAtlasMarkup("UI-LFG-DeclineMark", 12, 12)
 local READY_MARKS = { r = "UI-LFG-ReadyMark", n = "UI-LFG-DeclineMark", w = "UI-LFG-PendingMark" }
 
 local window, atticStatus, tab1, tab2, activeTab
-local sessionsPane, activePane
+local sessionsPane, activePane, joinPane
 local copyDialog
 
 -- Helpers --------------------------------------------------------------------------------------------------------
@@ -1586,9 +1586,10 @@ end
 -- Tab Switching & Bottom Bar Layout ------------------------------------------------------------------------------
 
 local function UpdateBottomBar()
-  local onSessions = (activeTab == 1)
+  local member = ns.member == true
+  local onSessions = member and activeTab == 1
   local S = ns.session
-  local onActive = (activeTab == 2) and S ~= nil
+  local onActive = member and activeTab == 2 and S ~= nil
   local isLeader = onActive and ns.IsPartyLeaderInSession()
 
   lobbyBar.bg:SetShown(onSessions)
@@ -1606,6 +1607,8 @@ local function UpdateBottomBar()
   sessionBar.ready:SetShown(isLeader)
   sessionBar.queue:SetShown(isLeader)
   sessionBar.sayBox:SetShown(onActive and not isLeader)
+  joinPane.ask:SetShown(ns.member == false)
+  joinPane.ask:SetEnabled(ns.CanAskAgain())
 
   if isLeader then
     local counting = ns.attempt and not ns.attempt.fired
@@ -1627,6 +1630,23 @@ end
 function ns.UpdateWindow()
   if not (window and sessionsPane and activePane) then return end
   window:SetTitle(ns.title)
+
+  -- Community gate: anyone outside the community sees only the join view.
+  local member = ns.member == true
+  tab1:SetShown(member)
+  tab2:SetShown(member)
+  sessionsPane:SetShown(member and activeTab == 1)
+  activePane:SetShown(member and activeTab == 2)
+  joinPane:SetShown(not member)
+  if not member then
+    atticStatus:SetText("")
+    joinPane.text:SetText(ns.member == nil and "Loading your communities."
+      or ns.db.asked and "Request sent. An officer whispers you an invite when they're online."
+      or ("%s is for members of the %s community. Press Ask to Join, and an officer whispers you an invite.")
+        :format(ns.title, ns.COMMUNITY))
+    UpdateBottomBar()
+    return
+  end
 
   -- Attic right-side live channel / connection status
   local S = ns.session
@@ -1651,6 +1671,46 @@ function ns.UpdateWindow()
     RefreshActivePane()
   end
   UpdateBottomBar()
+end
+
+-- Join View (Community Gate) ------------------------------------------------------------------------------------
+
+local function BuildJoinPane(win, parent)
+  local pane = CreateFrame("Frame", nil, parent)
+  pane:SetPoint("TOPLEFT", PADDING, -PADDING)
+  pane:SetPoint("BOTTOMRIGHT", -PADDING, PADDING)
+
+  pane.text = CreateText(pane)
+  pane.text:SetPoint("BOTTOMLEFT", pane, "LEFT", 0, 2 * ROW)
+  pane.text:SetPoint("BOTTOMRIGHT", pane, "RIGHT", 0, 2 * ROW)
+  pane.text:SetJustifyH("CENTER")
+  pane.text:SetSpacing(4)
+
+  local discord = CreateEditBox(pane, 160)
+  discord:SetPoint("TOP", pane.text, "BOTTOM", 0, -PADDING)
+  discord:SetText(ns.DISCORD)
+  discord:SetCursorPosition(0)
+  discord:SetScript("OnTextChanged", function(self, userInput)
+    if not userInput then return end
+    self:SetText(ns.DISCORD)
+    self:HighlightText()
+  end)
+  discord:SetScript("OnEnterPressed", EditBox_ClearFocus)
+  discord:SetScript("OnEscapePressed", EditBox_ClearFocus)
+
+  local hint = CreateText(pane, GameFontDisable)
+  hint:SetPoint("TOP", discord, "BOTTOM", 0, -4)
+  hint:SetText(("Discord. Click it, then press %s-C to copy."):format(COPY_KEY))
+
+  pane.ask = CreateButton(win, "Ask to Join", 128)
+  pane.ask:SetPoint("BOTTOMRIGHT", RIGHT_EDGE, BAR_BORDER + GAP)
+  pane.ask:SetScript("OnClick", ns.AskToJoin)
+  HookTooltip(pane.ask, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, "Ask to Join")
+    GameTooltip_AddNormalLine(tooltip, "Asks the community's officers for an invite. It repeats at every login until you are in.")
+    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, "Request sent. You can ask again in a minute.") end
+  end)
+  return pane
 end
 
 -- Build Main Window ----------------------------------------------------------------------------------------------
@@ -1704,6 +1764,7 @@ local function BuildWindow()
 
   sessionsPane = BuildSessionsPane(frame, frame.Inset)
   activePane = BuildActivePane(frame, frame.Inset)
+  joinPane = BuildJoinPane(frame, frame.Inset)
   window, ns.window = frame, frame
 
   activeTab = ns.session and 2 or 1

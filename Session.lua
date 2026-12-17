@@ -14,6 +14,7 @@ local _, ns = ...
 --   AP  id mode class lvl spec role ilvl rank note  -> solo player applies or joins waitlist (lobby or whisper)
 --   AW  id                                          -> applicant withdraws from waitlist
 --   WHB id                                          -> waitlist heartbeat from waiting player (3-min prune)
+--   Y   class lvl                                   -> non-member asks officers for a community invite (Core.lua)
 -- Session channel (CPQ<slug>) & direct WHISPER:
 --   JR  id wantParty class lvl spec role ilvl rank note partyBlob -> join session as party leader or applicant
 --   SS  id host bg maxP priv note slot1..slot3      -> full session header + leader mapping
