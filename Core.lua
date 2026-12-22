@@ -16,7 +16,7 @@ ns.PREFIX = PREFIX
 ns.LOBBY_CHANNEL = LOBBY_CHANNEL
 ns.title = C_AddOns.GetAddOnMetadata(addonName, "Title") or "Clean PvP Queue"
 ns.VERSION = C_AddOns.GetAddOnMetadata(addonName, "Version") or "1.0.0"
-ns.ICON = 2565243 -- interface/icons/ui_alliance_7legionmedal.blp
+ns.ICON = 2022762 -- interface/icons/achievement_rankedpvp_07.blp
 
 -- The club ID keys the gate, the same for every member, so a look-alike community named Clean PvP never counts.
 ns.COMMUNITY = "Clean PvP"

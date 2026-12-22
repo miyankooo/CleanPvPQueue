@@ -4,7 +4,7 @@
 ## Author: miyanko
 ## Version: 1.1.0
 ## Category: PvP
-## IconTexture: 2565243
+## IconTexture: 2022762
 ## SavedVariables: CleanPvPQueueDB
 
 Libs\LibStub\LibStub.lua

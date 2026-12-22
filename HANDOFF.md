@@ -12,7 +12,7 @@ Clean PvP Queue is a WoW Forever 1.60.1 addon (verified on UI build 71346, resou
 
 | File | What it holds |
 |---|---|
-| `CleanPvPQueue.toc` | Interface 16001, version 1.1.0, icon 2565243, load order |
+| `CleanPvPQueue.toc` | Interface 16001, version 1.1.0, icon 2022762, load order |
 | `Core.lua` | names, secret-value guards, Forever spec/role/iLvl/rank detection, inspect queue, lobby & session channels, priority whisper transport, community gate, slash commands, minimap launcher |
 | `Session.lua` | Session IDs, running sessions directory (no LFG board), 2x5/3x5 party slots, applicants & FIFO waiting list, cross-party invites + `InviteUnit` overflow hook, kick requests, leader handover, `/reload` recovery |
 | `Sync.lua` | direct-whisper NTP clock sync (`GetTimePreciseSec`), latency-compensated frame-accurate `OnUpdate` auto-queue, calibrated queue/pop spread verdicts, combat-safe `PVPReadyDialog` NO/WAIT overlay |
