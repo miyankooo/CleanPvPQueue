@@ -16,3 +16,4 @@ Core.lua
 Session.lua
 Sync.lua
 Window.lua
+Test.lua

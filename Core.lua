@@ -2,7 +2,7 @@ local addonName, ns = ...
 
 -- Clean PvP Queue core: names, secret-value guards, Forever spec/role/iLvl/rank detection,
 -- lobby and per-session chat channels, direct priority whisper transport, the community gate,
--- slash commands, and minimap launcher. Verified on Forever 1.60.1 (UI build 71346, resources build 71139).
+-- slash commands, and minimap launcher. Verified on Forever 1.60.1 (UI build 71542, resources build 71139).
 
 local PREFIX = "CleanPvPQueue"
 local LOBBY_CHANNEL = "CPQ"
@@ -54,6 +54,18 @@ function ns.Print(message)
   print(NORMAL_FONT_COLOR:WrapTextInColorCode("[" .. ns.title .. "]") .. ": " .. message)
 end
 
+-- Own RaidWarningFrameTemplate instance so Blizzard's shared RaidWarningFrame pool and center anchors stay untainted.
+local alertFrame
+function ns.Alert(text, color, displayTime)
+  if not alertFrame then
+    alertFrame = CreateFrame("Frame", nil, UIParent, "RaidWarningFrameTemplate")
+    alertFrame:UnregisterAllEvents()
+    alertFrame:SetFrameStrata("HIGH")
+    alertFrame:SetPoint("TOP", UIParent, "TOP", 0, -182) -- Blizzard_RaidWarning/RaidWarning.xml:20
+  end
+  alertFrame:AddMessage(text, color or NORMAL_FONT_COLOR, displayTime)
+end
+
 -- Names and formatting -------------------------------------------------------------------------------------------
 
 function ns.ClassColored(class, text)
@@ -91,12 +103,8 @@ function ns.RoleIconAtlas(role)
 end
 
 function ns.RoleIconMarkup(role, size)
-  size = size or 14
+  size = size or 16
   return CreateAtlasMarkup(ns.RoleIconAtlas(role), size, size)
-end
-
-function ns.ClassIconAtlas(class)
-  return class and ("classicon-" .. class:lower()) or nil
 end
 
 local CHECK_PVP_REGIONS = { US = "us", EU = "eu", KR = "kr", TW = "tw" }
@@ -338,9 +346,9 @@ local function ProcessInspectQueue()
 end
 
 function ns.QueuePartyInspects()
-  if InCombatLockdown() or not IsInGroup() or IsInRaid() then return end
+  if InCombatLockdown() or not IsInGroup(LE_PARTY_CATEGORY_HOME) or IsInRaid(LE_PARTY_CATEGORY_HOME) then return end
   wipe(inspectQueue)
-  for i = 1, GetNumSubgroupMembers() do
+  for i = 1, GetNumSubgroupMembers(LE_PARTY_CATEGORY_HOME) do
     inspectQueue[#inspectQueue + 1] = "party" .. i
   end
   if not inspectTimer then
@@ -371,6 +379,7 @@ end
 ns.lobbyReady = false
 ns.sessionChannel = nil -- e.g. "CPQwildrabbithowling"
 ns.sessionChannelFull = false
+local pendingLeaveChannels = {}
 
 local function ChannelNumber(name)
   if not name or name == "" then return 0 end
@@ -386,6 +395,10 @@ end
 
 function ns.GetSessionChannelNumber()
   return ChannelNumber(ns.sessionChannel)
+end
+
+function ns.GetChannelNumberForSession(sessionId)
+  return ChannelNumber(ns.SessionChannelName(sessionId))
 end
 
 local function ChatFrameHasChannel(frame, chanName)
@@ -515,19 +528,79 @@ function ns.JoinSessionChannel(sessionId)
   return chanName
 end
 
-function ns.LeaveSessionChannel()
-  local chanName = ns.sessionChannel
-  ns.sessionChannel = nil
-  ns.sessionChannelFull = false
-  if not chanName then return end
+local function LeaveNamedChannel(chanName)
+  if not chanName or chanName == "" then return end
   if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.RemoveChannel then
     DEFAULT_CHAT_FRAME:RemoveChannel(chanName)
   elseif RemoveChatWindowChannel and DEFAULT_CHAT_FRAME then
     RemoveChatWindowChannel(DEFAULT_CHAT_FRAME:GetID(), chanName)
   end
+  if C_ChatInfo.InChatMessagingLockdown() then
+    pendingLeaveChannels[chanName] = true
+    return
+  end
+  pendingLeaveChannels[chanName] = nil
   if ChannelNumber(chanName) > 0 then
     LeaveChannelByName(chanName)
   end
+end
+
+local function FlushPendingChannelLeaves()
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  for chanName in pairs(pendingLeaveChannels) do
+    if not (ns.sessionChannel and ns.sessionChannel:lower() == chanName:lower()) then
+      LeaveNamedChannel(chanName)
+    else
+      pendingLeaveChannels[chanName] = nil
+    end
+  end
+end
+
+function ns.LeaveStaleSessionChannels()
+  if C_ChatInfo.InChatMessagingLockdown() then return end
+  local list = { GetChannelList() }
+  local activeLower = ns.sessionChannel and ns.sessionChannel:lower() or nil
+  for i = 1, #list, 3 do
+    local name = list[i + 1]
+    if type(name) == "string" and #name > #LOBBY_CHANNEL and name:sub(1, #LOBBY_CHANNEL):lower() == LOBBY_CHANNEL:lower() then
+      if not activeLower or name:lower() ~= activeLower then
+        LeaveNamedChannel(name)
+      end
+    end
+  end
+end
+
+function ns.LeaveSessionChannel()
+  local chanName = ns.sessionChannel
+  ns.sessionChannel = nil
+  ns.sessionChannelFull = false
+  if not chanName then return end
+  LeaveNamedChannel(chanName)
+end
+
+function ns.OpenOrJoinSessionChannel(sessionId)
+  local targetId = sessionId or (ns.session and ns.session.id)
+  local chanName = ns.SessionChannelName(targetId)
+  if not chanName then return false end
+  local num = ChannelNumber(chanName)
+  if num > 0 then
+    EnsureVisibleInDefaultChat(chanName)
+    if ChatFrameUtil and ChatFrameUtil.OpenChat and ChatFrameUtil.GetSlashCommandForChannelOpenChat then
+      ChatFrameUtil.OpenChat(ChatFrameUtil.GetSlashCommandForChannelOpenChat(num) .. " ")
+    end
+    return true
+  end
+  if C_ChatInfo.InChatMessagingLockdown() then
+    UIErrorsFrame:AddExternalErrorMessage("Chat is restricted here. Join the channel after leaving combat or the battleground.")
+    return false
+  end
+  if not ns.session or ns.session.id == targetId then
+    ns.JoinSessionChannel(targetId)
+  else
+    JoinTemporaryChannel(chanName, nil, DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME:GetID() or 1, 1)
+  end
+  ns.Refresh()
+  return true
 end
 
 -- Transport: Urgent Direct Whispers + Deduped Non-Urgent Queue ---------------------------------------------------
@@ -544,21 +617,34 @@ end
 
 local outQueue = {}
 local drainTicker
+local QUEUE_TTL = 30
 
 local function TrySend(chatType, target, payload)
-  if C_ChatInfo.InChatMessagingLockdown() then return true end
+  if C_ChatInfo.InChatMessagingLockdown() then return "retry" end
+  local res
   if chatType == "CHANNEL" then
     local num = ChannelNumber(target)
-    if num <= 0 then return false end
-    local res = C_ChatInfo.SendAddonMessage(PREFIX, payload, "CHANNEL", tostring(num))
-    return res == Enum.SendAddonMessageResult.Success
+    if num <= 0 then return "retry" end
+    res = C_ChatInfo.SendAddonMessage(PREFIX, payload, "CHANNEL", tostring(num))
   else
-    local res = C_ChatInfo.SendAddonMessage(PREFIX, payload, chatType, target)
-    return res == Enum.SendAddonMessageResult.Success
+    res = C_ChatInfo.SendAddonMessage(PREFIX, payload, chatType, target)
   end
+  if res == Enum.SendAddonMessageResult.Success then return "ok" end
+  if res == Enum.SendAddonMessageResult.AddonMessageThrottle
+    or res == Enum.SendAddonMessageResult.ChannelThrottle
+    or res == Enum.SendAddonMessageResult.AddOnMessageLockdown then
+    return "retry"
+  end
+  return "drop"
 end
 
 local function DrainOutQueue()
+  local now = GetTime()
+  for i = #outQueue, 1, -1 do
+    if now - (outQueue[i].at or now) > QUEUE_TTL then
+      table.remove(outQueue, i)
+    end
+  end
   if #outQueue == 0 then
     if drainTicker then drainTicker:Cancel(); drainTicker = nil end
     return
@@ -574,12 +660,15 @@ local function DrainOutQueue()
     if blocked[route] then
       i = i + 1
     else
-      if TrySend(item.chatType, item.target, item.payload) then
+      local status = TrySend(item.chatType, item.target, item.payload)
+      if status == "ok" then
         table.remove(outQueue, i)
         sent = sent + 1
+      elseif status == "drop" then
+        table.remove(outQueue, i)
       else
         item.tries = item.tries + 1
-        if item.tries >= 6 then
+        if item.tries >= 10 then
           table.remove(outQueue, i)
         else
           blocked[route] = true
@@ -591,26 +680,27 @@ local function DrainOutQueue()
 end
 
 local function EnqueueSend(chatType, target, payload, dedupKey)
-  if C_ChatInfo.InChatMessagingLockdown() then return end
+  local now = GetTime()
   if dedupKey then
     for i = #outQueue, 1, -1 do
       if outQueue[i].dedupKey == dedupKey then
         outQueue[i].payload = payload
+        outQueue[i].at = now
         return
       end
     end
   end
-  outQueue[#outQueue + 1] = { chatType = chatType, target = target, payload = payload, dedupKey = dedupKey, tries = 0 }
+  outQueue[#outQueue + 1] = { chatType = chatType, target = target, payload = payload, dedupKey = dedupKey, tries = 0, at = now }
   if not drainTicker then
     drainTicker = C_Timer.NewTicker(QUEUE_DRAIN_INTERVAL, DrainOutQueue)
   end
 end
 
--- Urgent direct whisper: bypasses queue immediately for PING, PONG, GO, ABORT, BM, Q, POP.
+-- Urgent direct whisper: bypasses queue immediately for PING, PONG, GO, ABORT, BM, Q, POP, V.
 function ns.WhisperUrgent(target, ...)
-  if not target or target == "" or target == ns.me or C_ChatInfo.InChatMessagingLockdown() then return end
+  if not target or target == "" or target == ns.me then return end
   local payload = Encode(...)
-  if not TrySend("WHISPER", target, payload) then
+  if TrySend("WHISPER", target, payload) == "retry" then
     EnqueueSend("WHISPER", target, payload)
   end
 end
@@ -641,18 +731,17 @@ function ns.SendSession(dedupTag, ...)
   EnqueueSend("CHANNEL", ns.sessionChannel, payload, key)
 end
 
--- Direct PARTY/RAID addon relay so teammates with the addon receive countdowns and verdicts
--- even if their custom session chat channel is still joining or hit the 10-channel cap.
+-- Direct home PARTY/RAID addon relay so teammates receive session sync, countdowns and verdicts even without the chat channel.
 function ns.SendOwnPartyAddon(...)
-  if C_ChatInfo.InChatMessagingLockdown() or not IsInGroup() then return end
-  local chatType = IsInRaid() and "RAID" or "PARTY"
+  if C_ChatInfo.InChatMessagingLockdown() or not IsInGroup(LE_PARTY_CATEGORY_HOME) then return end
+  local chatType = IsInRaid(LE_PARTY_CATEGORY_HOME) and "RAID" or "PARTY"
   C_ChatInfo.SendAddonMessage(PREFIX, Encode(...), chatType)
 end
 
 function ns.SendPartyChat(text)
   if C_ChatInfo.InChatMessagingLockdown() then return end
-  if IsInGroup() then
-    C_ChatInfo.SendChatMessage(text, IsInRaid() and "RAID" or "PARTY")
+  if IsInGroup(LE_PARTY_CATEGORY_HOME) then
+    C_ChatInfo.SendChatMessage(text, IsInRaid(LE_PARTY_CATEGORY_HOME) and "RAID" or "PARTY")
   end
 end
 
@@ -742,12 +831,13 @@ end
 
 -- Whispers the community's first invite link, as its Link to Chat builds it (CommunitiesTicketManagerDialog.lua:514-523).
 function ns.SendInvite(name)
-  local ticket = clubId and C_Club.GetTickets(clubId)[1]
-  if not ticket then
-    return UIErrorsFrame:AddExternalErrorMessage("Create an invite link in the community's Invite Members window first.")
-  end
   if C_ChatInfo.InChatMessagingLockdown() then
     return UIErrorsFrame:AddExternalErrorMessage("Chat is restricted here. Send the invite later.")
+  end
+  local tickets = clubId and C_Club.GetTickets(clubId)
+  local ticket = tickets and ns.CanAccess(tickets) and tickets[1] or nil
+  if not ticket then
+    return UIErrorsFrame:AddExternalErrorMessage("Create an invite link in the community's Invite Members window first.")
   end
   C_ChatInfo.SendChatMessage(("Your invite to %s: %s"):format(ns.COMMUNITY,
     GetClubTicketLink(ticket.ticketId, ns.COMMUNITY, Enum.ClubType.Character)), "WHISPER", nil, name)
@@ -781,6 +871,7 @@ local function StartCommunity()
     featuresStarted = true
     ns.JoinLobbyChannel()
     if ns.RestoreSavedSession then ns.RestoreSavedSession() end
+    ns.LeaveStaleSessionChannels()
   elseif ns.db.asked then
     ns.JoinLobbyChannel()
   end
@@ -823,12 +914,14 @@ events:SetScript("OnEvent", function(self, event, ...)
         if ns.OnSessionChannelReady then ns.OnSessionChannelReady(ns.sessionChannel) end
       end
       ns.Refresh()
-    elseif noticeType == "YOU_JOINED" or noticeType == "YOU_CHANGED" then
+    elseif noticeType == "YOU_JOINED" or noticeType == "YOU_CHANGED" or noticeType == "YOU_LEFT" then
       -- If a zone or permanent channel finished joining after our addon channels, keep addon channels at the end.
       if ChannelNumber(LOBBY_CHANNEL) > 0 then EnsureChannelAtEnd(LOBBY_CHANNEL) end
       if ns.sessionChannel and ChannelNumber(ns.sessionChannel) > 0 then EnsureChannelAtEnd(ns.sessionChannel) end
+      if chanName and chanName:sub(1, #LOBBY_CHANNEL):lower() == LOBBY_CHANNEL:lower() then ns.Refresh() end
     end
   elseif event == "INITIAL_CLUBS_LOADED" or event == "CLUB_ADDED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
+    FlushPendingChannelLeaves()
     StartCommunity()
   elseif event == "INSPECT_READY" then
     OnInspectReady(...)
@@ -844,7 +937,6 @@ events:SetScript("OnEvent", function(self, event, ...)
     ns.db.battlemasters = ns.db.battlemasters or {}
     ns.db.bmOptions = ns.db.bmOptions or {}
     ns.db.roleOverride = ns.db.roleOverride or {}
-    ns.db.autoQueue = ns.db.autoQueue ~= false
     C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
   end
 end)
@@ -879,7 +971,12 @@ end)
 -- Window toggle and minimap launcher -----------------------------------------------------------------------------
 
 SLASH_CLEANPVPQUEUE1, SLASH_CLEANPVPQUEUE2 = "/cleanpvp", "/cpq"
-SlashCmdList.CLEANPVPQUEUE = function()
+SlashCmdList.CLEANPVPQUEUE = function(msg)
+  local cmd, rest = strtrim(msg or ""):match("^(%S+)%s*(.*)$")
+  if cmd and cmd:lower() == "test" and ns.HandleTestCommand then
+    ns.HandleTestCommand(rest)
+    return
+  end
   ns.Toggle()
 end
 
