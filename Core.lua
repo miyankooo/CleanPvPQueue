@@ -24,8 +24,9 @@ ns.CLUB_ID = "217005992"
 ns.DISCORD = "discord.gg/4y4HVYP2dB"
 ns.member = nil -- true or false once the clubs are read, nil before
 
-ns.ROLES = { "TANK", "HEALER", "DAMAGER" }
-ns.ROLE_NAMES = { TANK = TANK, HEALER = HEALER, DAMAGER = DAMAGER }
+ns.ROLES = { "TANK", "HEALER", "DAMAGER", "FC" }
+ns.ROLE_NAMES = { TANK = TANK, HEALER = HEALER, DAMAGER = DAMAGER, FC = "Flag Carrier" }
+ns.CLASSES = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
 local classNames = LocalizedClassList()
 
 -- Secret value guard (restrictions.md) ---------------------------------------------------------------------------
@@ -96,6 +97,10 @@ function ns.Display(name)
 end
 
 function ns.RoleIconAtlas(role)
+  if role == "FC" then
+    local faction = UnitFactionGroup and ns.SafeString(UnitFactionGroup("player")) or nil
+    return faction == "Horde" and "nameplates-icon-flag-horde" or "nameplates-icon-flag-alliance"
+  end
   if role == "TANK" or role == "HEALER" or role == "DAMAGER" then
     return GetMicroIconForRole(role)
   end
@@ -254,19 +259,27 @@ function ns.GetMyRole()
   local spec = ns.GetMySpec()
   local key = (ns.class or "") .. ":" .. spec
   local override = ns.db and ns.db.roleOverride and ns.db.roleOverride[key]
-  if override == "TANK" or override == "HEALER" or override == "DAMAGER" then
+  if override == "TANK" or override == "HEALER" or override == "DAMAGER" or override == "FC" then
     return override
   end
   return ns.InferRole(ns.class, spec)
 end
 
 function ns.SetMyRole(role)
-  if role ~= "TANK" and role ~= "HEALER" and role ~= "DAMAGER" then return end
+  if role ~= "TANK" and role ~= "HEALER" and role ~= "DAMAGER" and role ~= "FC" then return end
   local spec = ns.GetMySpec()
   local key = (ns.class or "") .. ":" .. spec
   ns.db.roleOverride[key] = role
   if ns.OnSelfProfileChanged then ns.OnSelfProfileChanged() end
   ns.Refresh()
+end
+
+function ns.GetMyZone()
+  local zone = GetRealZoneText and ns.SafeString(GetRealZoneText()) or nil
+  if not zone or zone == "" then
+    zone = GetZoneText and ns.SafeString(GetZoneText()) or ""
+  end
+  return zone or ""
 end
 
 function ns.GetMyItemLevel()
@@ -894,9 +907,10 @@ events:SetScript("OnEvent", function(self, event, ...)
       ns.OnAddonMessage(distribution, sender, strsplit("\t", text))
     end
   elseif event == "CHAT_MSG_CHANNEL_NOTICE" then
-    local noticeType = select(1, ...)
-    local chanName = select(9, ...)
-    if not ns.CanAccess(chanName) then return end
+    if C_ChatInfo.InChatMessagingLockdown() then return end
+    local noticeType = ns.SafeString(select(1, ...))
+    local chanName = ns.SafeString(select(9, ...))
+    if not chanName then return end
     if chanName == LOBBY_CHANNEL then
       if ChannelNumber(LOBBY_CHANNEL) > 0 then
         EnsureChannelAtEnd(LOBBY_CHANNEL)

@@ -6,18 +6,20 @@ local _, ns = ...
 --
 -- Addon message kinds (tab-separated):
 -- Lobby channel (CPQ):
---   SQ                                              -> ask active hosts to re-advertise running sessions
---   SL  id bg maxP pCnt plyrCnt T H D wlCnt host class status note ver -> running session advertisement
+--   SQ                                              -> ask active hosts & LFG players to re-advertise
+--   SL  id bg maxP pCnt plyrCnt T H D wlCnt host class status note ver lfm needs -> running session advertisement
 --   SD  id                                          -> session closed / delisted
 --   SRD id                                          -> browser asks host for live party/member roster preview
 --   SDET id slot leader rosterBlob                  -> host replies with party roster preview for browser
+--   LG  class lvl spec role ilvl rank zone bgs note -> solo player signed up in LFG
+--   LGX                                             -> solo player left LFG
 --   AP  id mode class lvl spec role ilvl rank note  -> solo player applies or joins waitlist (lobby or whisper)
 --   AW  id                                          -> applicant withdraws from waitlist
 --   WHB id                                          -> waitlist heartbeat from waiting player (3-min prune)
 --   Y   class lvl                                   -> non-member asks officers for a community invite (Core.lua)
 -- Session channel (CPQ<slug>) & direct WHISPER:
 --   JR  id wantParty class lvl spec role ilvl rank note partyBlob mode -> join session as party leader, applicant or bench
---   SS  id host bg maxP priv note slot1..slot3      -> full session header + leader mapping
+--   SS  id host bg maxP priv note slot1..slot3 lfm needs -> full session header + leader mapping + LFM needs
 --   PR  id slot leader inRaid bmNpc bmBg pingMs rosterBlob -> party slot live roster & battlemaster report
 --   WL  id waitlistBlob                             -> updated applicants and bench list
 --   PL  id slot                                     -> party leader leaves session slot
@@ -35,6 +37,10 @@ local PARTY_SIZE = 5
 local DESERTER_SPELL_ID = 26013 -- wago.tools SpellName build 71139
 local ADVERTISE_INTERVAL = 45
 local SESSION_EXPIRE = 160
+local LFG_EXPIRE = 180
+local LFG_HEARTBEAT = 45
+local LFG_MAX_AGE = 3600
+local MATCH_NOTICE_COOLDOWN = 300
 local HEARTBEAT_INTERVAL = 15
 local MEMBER_PING_TTL = 90
 local WAITLIST_OFFLINE_TTL = 180 -- prune stale/offline waiting list entries after 3 minutes
@@ -44,11 +50,15 @@ local RELOAD_TTL = 300
 
 local SOUND_APPLICANT = SOUNDKIT.UI_GROUP_FINDER_RECEIVE_APPLICATION
 local memberPings = {} -- Canonical name -> { ms, at }
+local matchNoticedAt = {} -- key -> GetTime() for quiet LFM/LFG match notices
 
 ns.PARTY_SIZE = PARTY_SIZE
-ns.directory = {} -- sessionId -> { id, host, hostClass, bg, maxParties, partyCount, playerCount, tanks, healers, dps, waitCount, note, version, expires }
+ns.directory = {} -- sessionId -> { id, host, hostClass, bg, maxParties, partyCount, playerCount, tanks, healers, dps, waitCount, note, version, lfm, needs, expires }
 ns.session = nil  -- active session table
-ns.form = { bg = nil, maxParties = 3, private = false, note = "" }
+ns.form = { bg = nil, maxParties = 3, private = false, lfm = true, note = "" }
+ns.lfg = {}       -- Canonical name -> { name, class, level, spec, role, ilvl, rank, zone, bgs, note, since, expires }
+ns.lfgSelf = nil  -- { role, bgs, note, since, lastSent } when local player is signed up in LFG
+ns.lfgForm = { role = nil, bgs = {}, note = "" }
 
 -- Battleground list (verified on Forever 1.60.1) -----------------------------------------------------------------
 
@@ -234,7 +244,7 @@ local function DecodeRoster(blob)
         class = class ~= "" and class or nil,
         level = tonumber(lvl) or 0,
         spec = spec or "",
-        role = (role == "TANK" or role == "HEALER" or role == "DAMAGER") and role or "DAMAGER",
+        role = (role == "TANK" or role == "HEALER" or role == "DAMAGER" or role == "FC") and role or "DAMAGER",
         ilvl = tonumber(ilvl) or 0,
         rank = tonumber(rank) or 0,
         pingMs = tonumber(pms) or 0,
@@ -282,7 +292,7 @@ local function DecodeWaitlist(blob)
         class = class ~= "" and class or nil,
         level = tonumber(lvl) or 0,
         spec = spec or "",
-        role = (role == "TANK" or role == "HEALER" or role == "DAMAGER") and role or "DAMAGER",
+        role = (role == "TANK" or role == "HEALER" or role == "DAMAGER" or role == "FC") and role or "DAMAGER",
         ilvl = tonumber(ilvl) or 0,
         rank = tonumber(rank) or 0,
         mode = (mode == "bench" or mode == "waitlist") and "bench" or "apply",
@@ -293,6 +303,162 @@ local function DecodeWaitlist(blob)
     end
   end
   return out
+end
+
+-- Session LFM Needs & Battleground Set Helpers -------------------------------------------------------------------
+
+local NEED_ROLE_TO_CODE = { TANK = "T", HEALER = "H", DAMAGER = "D", FC = "F", ANY = "A" }
+local CODE_TO_NEED_ROLE = { T = "TANK", H = "HEALER", D = "DAMAGER", F = "FC", A = "ANY" }
+local VALID_CLASS_SET = {
+  WARRIOR = true, PALADIN = true, HUNTER = true, ROGUE = true, PRIEST = true,
+  SHAMAN = true, MAGE = true, WARLOCK = true, DRUID = true,
+}
+local BG_SHORT_BY_NAME = {
+  ["Warsong Gulch"] = "WSG",
+  ["Arathi Basin"] = "AB",
+  ["Darkspear Islands"] = "DS",
+}
+local BG_CODE_BY_NAME = {
+  ["Warsong Gulch"] = "W",
+  ["Arathi Basin"] = "A",
+  ["Darkspear Islands"] = "D",
+}
+local BG_NAME_BY_CODE = {
+  W = "Warsong Gulch",
+  A = "Arathi Basin",
+  D = "Darkspear Islands",
+}
+
+local function CloneNeeds(list)
+  local out = {}
+  for _, e in ipairs(list or {}) do
+    if (e.count or 0) > 0 then
+      out[#out + 1] = { role = e.role or "ANY", class = e.class or "ANY", count = math.min(15, e.count) }
+    end
+  end
+  return out
+end
+
+function ns.EncodeNeeds(needs)
+  local parts = {}
+  for i = 1, math.min(#(needs or {}), 8) do
+    local e = needs[i]
+    if (e.count or 0) > 0 then
+      local rc = NEED_ROLE_TO_CODE[e.role or "ANY"] or "A"
+      local cls = (e.class and VALID_CLASS_SET[e.class]) and e.class or "ANY"
+      parts[#parts + 1] = ("%s:%s:%d"):format(rc, cls, math.min(15, e.count))
+    end
+  end
+  return table.concat(parts, ",")
+end
+
+function ns.DecodeNeeds(str)
+  local out = {}
+  if not str or str == "" then return out end
+  for rc, cls, cnt in str:gmatch("(%u):(%u+):(%d+)") do
+    local n = tonumber(cnt) or 0
+    if n > 0 and #out < 8 then
+      out[#out + 1] = {
+        role = CODE_TO_NEED_ROLE[rc] or "ANY",
+        class = VALID_CLASS_SET[cls] and cls or "ANY",
+        count = math.min(15, n),
+      }
+    end
+  end
+  return out
+end
+
+local function NeedRoleLabel(role, count)
+  if role == "HEALER" then return count == 1 and "Healer" or "Healers" end
+  if role == "TANK" then return count == 1 and "Tank" or "Tanks" end
+  if role == "FC" then return count == 1 and "Flag Carrier" or "Flag Carriers" end
+  if role == "DAMAGER" then return "DPS" end
+  return count == 1 and "Player" or "Players"
+end
+
+function ns.FormatNeedEntry(e, colored, withIcon)
+  local count = e.count or 1
+  local prefix = count > 1 and (count .. " ") or "1 "
+  local icon = (withIcon and e.role and e.role ~= "ANY") and (ns.RoleIconMarkup(e.role, 16) .. " ") or ""
+  if e.class and e.class ~= "ANY" then
+    local clsName = ns.ClassName(e.class)
+    if colored then clsName = ns.ClassColored(e.class, clsName) end
+    if e.role and e.role ~= "ANY" then
+      return icon .. prefix .. clsName .. " " .. NeedRoleLabel(e.role, count)
+    end
+    return icon .. prefix .. clsName
+  end
+  return icon .. prefix .. NeedRoleLabel(e.role or "ANY", count)
+end
+
+function ns.FormatNeedsText(needs, colored, withIcon, maxItems)
+  if not needs or #needs == 0 then return "" end
+  local parts = {}
+  local limit = maxItems and math.min(#needs, maxItems) or #needs
+  for i = 1, limit do
+    if (needs[i].count or 0) > 0 then
+      parts[#parts + 1] = ns.FormatNeedEntry(needs[i], colored, withIcon)
+    end
+  end
+  local text = table.concat(parts, ", ")
+  if maxItems and #needs > maxItems then
+    text = text .. (", +%d more"):format(#needs - maxItems)
+  end
+  return text
+end
+
+function ns.NeedsMatch(needs, class, role)
+  if not needs or #needs == 0 then return true end
+  for _, e in ipairs(needs) do
+    if (e.count or 0) > 0 then
+      local classOk = (e.class == "ANY" or e.class == class)
+      local roleOk = (e.role == "ANY" or e.role == role)
+      if classOk and roleOk then return true end
+    end
+  end
+  return false
+end
+
+local function EncodeBgSet(set)
+  if not set then return "" end
+  local parts = {}
+  for _, bg in ipairs(ns.Battlegrounds()) do
+    if set[bg] then
+      parts[#parts + 1] = BG_CODE_BY_NAME[bg] or CleanField(bg)
+    end
+  end
+  return table.concat(parts, ",")
+end
+
+local function DecodeBgSet(str)
+  if not str or str == "" then return nil end
+  local set, any = {}, false
+  for tok in str:gmatch("[^,]+") do
+    local name = BG_NAME_BY_CODE[tok] or tok
+    if name ~= "" then
+      set[name] = true
+      any = true
+    end
+  end
+  return any and set or nil
+end
+
+function ns.FormatBgSet(set)
+  if not set or not next(set) then return "Any BG" end
+  local parts = {}
+  for _, bg in ipairs(ns.Battlegrounds()) do
+    if set[bg] then parts[#parts + 1] = BG_SHORT_BY_NAME[bg] or bg end
+  end
+  if #parts == 0 then
+    for bg in pairs(set) do parts[#parts + 1] = BG_SHORT_BY_NAME[bg] or bg end
+    table.sort(parts)
+  end
+  return table.concat(parts, ", ")
+end
+
+local function BgSetMatches(set, bg)
+  if not set or not next(set) or not bg or bg == "" then return true end
+  return set[bg] == true
 end
 
 -- Session helpers ------------------------------------------------------------------------------------------------
@@ -322,6 +488,8 @@ local function SaveSessionState()
     bg = S.bg,
     maxParties = S.maxParties,
     private = S.private,
+    lfm = S.lfm,
+    needs = ns.EncodeNeeds(S.needs),
     note = S.note,
     host = S.host,
     mySlot = S.mySlot,
@@ -331,8 +499,8 @@ end
 
 function ns.SessionCounts(S)
   S = S or ns.session
-  if not S then return 0, 0, 0, 0, 0 end
-  local partyCount, playerCount, tanks, healers, dps = 0, 0, 0, 0, 0
+  if not S then return 0, 0, 0, 0, 0, 0 end
+  local partyCount, playerCount, tanks, healers, dps, fcs = 0, 0, 0, 0, 0, 0
   for k = 1, S.maxParties do
     local p = S.parties[k]
     if p and p.leader then
@@ -341,11 +509,12 @@ function ns.SessionCounts(S)
         playerCount = playerCount + 1
         if m.role == "TANK" then tanks = tanks + 1
         elseif m.role == "HEALER" then healers = healers + 1
+        elseif m.role == "FC" then fcs = fcs + 1
         else dps = dps + 1 end
       end
     end
   end
-  return partyCount, playerCount, tanks, healers, dps
+  return partyCount, playerCount, tanks, healers, dps, fcs
 end
 
 function ns.SessionSpecSummary(S)
@@ -534,17 +703,20 @@ end
 local function BroadcastDirectory()
   local S = ns.session
   if not (S and ns.IsSessionHost()) or S.private then return end
-  local pCnt, plyrCnt, t, h, d = ns.SessionCounts(S)
+  local pCnt, plyrCnt, t, h, d, fc = ns.SessionCounts(S)
   local hostParty = S.parties[S.mySlot or 1]
   local hostClass = (hostParty and hostParty.members and hostParty.members[1] and hostParty.members[1].class) or ns.class or ""
   local status = CurrentSessionStatus(S)
-  ns.SendLobby("SL:" .. S.id, "SL", S.id, S.bg or "", S.maxParties, pCnt, plyrCnt, t, h, d, #(S.waitlist or {}),
-    S.host, hostClass, status, CleanField(S.note or ""), ns.VERSION)
+  local lfmFlag = S.lfm and "1" or "0"
+  local needsStr = ns.EncodeNeeds(S.needs)
+  ns.SendLobby("SL:" .. S.id, "SL", S.id, S.bg or "", S.maxParties, pCnt, plyrCnt, t + fc, h, d, #(S.waitlist or {}),
+    S.host, hostClass, status, CleanField(S.note or ""), ns.VERSION, lfmFlag, needsStr)
   -- Mirror live session and its full parties directly into our own directory entry.
   ns.directory[S.id] = {
     id = S.id, host = S.host, hostClass = hostClass, bg = S.bg, maxParties = S.maxParties,
-    partyCount = pCnt, playerCount = plyrCnt, tanks = t, healers = h, dps = d,
+    partyCount = pCnt, playerCount = plyrCnt, tanks = t, healers = h, dps = d, fcs = fc,
     waitCount = #(S.waitlist or {}), status = status, note = S.note or "", version = ns.VERSION,
+    lfm = S.lfm == true, needs = CloneNeeds(S.needs),
     expires = GetTime() + SESSION_EXPIRE, isSelf = true, parties = S.parties, rosterAt = GetTime(),
   }
 end
@@ -571,15 +743,17 @@ local function BroadcastSessionHeader(targetWhisper)
   local s1 = S.parties[1] and S.parties[1].leader or ""
   local s2 = S.parties[2] and S.parties[2].leader or ""
   local s3 = S.parties[3] and S.parties[3].leader or ""
+  local lfmFlag = S.lfm and "1" or "0"
+  local needsStr = ns.EncodeNeeds(S.needs)
   if targetWhisper then
     ns.WhisperLatest("SS", targetWhisper, "SS", S.id, S.host, S.bg or "", S.maxParties, S.private and "1" or "0",
-      CleanField(S.note or ""), s1, s2, s3)
+      CleanField(S.note or ""), s1, s2, s3, lfmFlag, needsStr)
   else
     ns.SendSession("SS", "SS", S.id, S.host, S.bg or "", S.maxParties, S.private and "1" or "0",
-      CleanField(S.note or ""), s1, s2, s3)
+      CleanField(S.note or ""), s1, s2, s3, lfmFlag, needsStr)
     for _, partner in ipairs(ns.PartnerLeaders()) do
       ns.WhisperLatest("SS", partner.leader, "SS", S.id, S.host, S.bg or "", S.maxParties, S.private and "1" or "0",
-        CleanField(S.note or ""), s1, s2, s3)
+        CleanField(S.note or ""), s1, s2, s3, lfmFlag, needsStr)
     end
   end
 end
@@ -714,13 +888,22 @@ end
 local function NewSessionObject(id, opts)
   opts = opts or {}
   local bgs = ns.Battlegrounds()
+  local isPriv = opts.private == true
+  local isLfm
+  if opts.lfm ~= nil then
+    isLfm = opts.lfm == true
+  else
+    isLfm = not isPriv
+  end
   return {
     id = id,
     channel = ns.SessionChannelName(id),
     host = opts.host or ns.me,
     bg = opts.bg or ns.form.bg or bgs[1],
     maxParties = (opts.maxParties == 2) and 2 or 3,
-    private = opts.private == true,
+    private = isPriv,
+    lfm = isLfm,
+    needs = type(opts.needs) == "string" and ns.DecodeNeeds(opts.needs) or CloneNeeds(opts.needs),
     note = opts.note or ns.form.note or "",
     parties = {},
     waitlist = {},
@@ -734,6 +917,7 @@ end
 
 function ns.CreateSession(opts)
   opts = opts or {}
+  if ns.lfgSelf then ns.StopLfg(true) end
   if ns.session then ns.LeaveSession(true) end
   if ns.group.InRaid() then
     UIErrorsFrame:AddExternalErrorMessage("Convert your raid to a party of 5 first.")
@@ -746,11 +930,22 @@ function ns.CreateSession(opts)
   local id = opts.id and ns.NormalizeSessionId(opts.id) or ns.GenerateSessionId()
   local maxP = opts.parties or opts.maxParties or ns.form.maxParties or 3
   local bg = opts.bg or ns.form.bg or ns.Battlegrounds()[1]
-  local priv = opts.private ~= nil and opts.private or ns.form.private
+  local priv
+  if opts.private ~= nil then
+    priv = opts.private == true
+  else
+    priv = ns.form.private == true
+  end
+  local lfm
+  if opts.lfm ~= nil then
+    lfm = opts.lfm == true
+  else
+    lfm = (not priv) and (ns.form.lfm ~= false)
+  end
   local note = opts.note ~= nil and opts.note or ns.form.note
 
   local S = NewSessionObject(id, {
-    host = ns.me, bg = bg, maxParties = maxP, private = priv, note = note, mySlot = 1,
+    host = ns.me, bg = bg, maxParties = maxP, private = priv, lfm = lfm, needs = opts.needs, note = note, mySlot = 1,
   })
   S.parties[1] = { leader = ns.me, members = {}, bmNpc = "", bmBg = "", pingMs = ns.WorldLatencyMs(), updatedAt = GetTime() }
   ns.session = S
@@ -966,6 +1161,161 @@ function ns.SetSessionPrivate(isPrivate)
   BroadcastSessionHeader()
   SaveSessionState()
   ns.Refresh()
+end
+
+function ns.SetSessionLfm(enabled)
+  local S = ns.session
+  if not (S and ns.IsSessionHost()) then return end
+  S.lfm = enabled == true
+  BroadcastSessionHeader()
+  if not S.private then BroadcastDirectory() end
+  SaveSessionState()
+  ns.Refresh()
+end
+
+function ns.ChangeSessionNeed(role, class, delta)
+  local S = ns.session
+  if not (S and ns.IsSessionHost()) then return end
+  role = (role == "TANK" or role == "HEALER" or role == "DAMAGER" or role == "FC" or role == "ANY") and role or "ANY"
+  class = (class and VALID_CLASS_SET[class]) and class or "ANY"
+  delta = tonumber(delta) or 0
+  if delta == 0 then return end
+  S.needs = S.needs or {}
+  local found, idx
+  for i, e in ipairs(S.needs) do
+    if e.role == role and e.class == class then found, idx = e, i; break end
+  end
+  if found then
+    found.count = math.min(15, (found.count or 0) + delta)
+    if found.count <= 0 then table.remove(S.needs, idx) end
+  elseif delta > 0 then
+    if #S.needs >= 8 then
+      UIErrorsFrame:AddExternalErrorMessage("You can list up to 8 needed roles or classes.")
+      return
+    end
+    S.needs[#S.needs + 1] = { role = role, class = class, count = math.min(15, delta) }
+  end
+  if delta > 0 and not S.lfm then S.lfm = true end
+  BroadcastSessionHeader()
+  if not S.private then BroadcastDirectory() end
+  SaveSessionState()
+  ns.Refresh()
+end
+
+function ns.ClearSessionNeeds()
+  local S = ns.session
+  if not (S and ns.IsSessionHost()) then return end
+  S.needs = {}
+  BroadcastSessionHeader()
+  if not S.private then BroadcastDirectory() end
+  SaveSessionState()
+  ns.Refresh()
+end
+
+-- Solo LFG Board (broadcast over CPQ lobby channel) --------------------------------------------------------------
+
+local function BroadcastSelfLfg(force)
+  local selfLfg = ns.lfgSelf
+  if not selfLfg then return end
+  local now = GetTime()
+  if not force and (now - (selfLfg.lastSent or 0)) < LFG_HEARTBEAT then return end
+  local role = selfLfg.role or ns.GetMyRole()
+  local spec = ns.GetMySpec()
+  local level = UnitLevel("player") or 60
+  local ilvl = ns.GetMyItemLevel()
+  local rank = ns.GetMyPvPRank()
+  local zone = ns.GetMyZone()
+  local bgsStr = EncodeBgSet(selfLfg.bgs)
+  local note = CleanField((selfLfg.note or ""):sub(1, 32))
+  selfLfg.lastSent = now
+  ns.lfg[ns.me] = {
+    name = ns.me, class = ns.class, level = level, spec = spec, role = role,
+    ilvl = ilvl, rank = rank, zone = zone, bgs = next(selfLfg.bgs) and selfLfg.bgs or nil,
+    note = note, since = selfLfg.since, expires = now + LFG_EXPIRE, isSelf = true,
+  }
+  ns.SendLobby("LG:" .. ns.me, "LG", ns.class or "", level, CleanField(spec), role, ilvl, rank,
+    CleanField(zone:sub(1, 28)), bgsStr, note)
+end
+
+function ns.IsLfgActive()
+  return ns.lfgSelf ~= nil and (GetTime() - (ns.lfgSelf.since or 0)) < LFG_MAX_AGE
+end
+
+function ns.StartLfg(opts)
+  opts = opts or {}
+  if ns.group.InGroup() or (ns.session and ns.session.mySlot) then
+    UIErrorsFrame:AddExternalErrorMessage("Leave your party before signing up solo in LFG.")
+    return false
+  end
+  local role = opts.role or ns.lfgForm.role or ns.GetMyRole()
+  if role ~= "TANK" and role ~= "HEALER" and role ~= "DAMAGER" and role ~= "FC" then
+    role = ns.GetMyRole()
+  end
+  ns.lfgForm.role = role
+  if role ~= ns.GetMyRole() then ns.SetMyRole(role) end
+  local bgs = {}
+  local srcBgs = opts.bgs or ns.lfgForm.bgs or {}
+  for bg, on in pairs(srcBgs) do
+    if on then bgs[bg] = true end
+  end
+  local note = strtrim(opts.note ~= nil and opts.note or ns.lfgForm.note or ""):sub(1, 32)
+  ns.lfgForm.note = note
+  ns.lfgSelf = {
+    role = role, bgs = bgs, note = note,
+    since = (ns.lfgSelf and ns.lfgSelf.since) or GetTime(),
+    lastSent = 0,
+  }
+  BroadcastSelfLfg(true)
+  ns.Print(("Signed up in LFG as %s (%s)."):format(ns.ROLE_NAMES[role] or role, ns.FormatBgSet(bgs)))
+  ns.Refresh()
+  return true
+end
+
+function ns.StopLfg(silent)
+  if not ns.lfgSelf then return end
+  ns.lfgSelf = nil
+  ns.lfg[ns.me] = nil
+  ns.SendLobby("LG:" .. ns.me, "LGX")
+  if not silent then ns.Print("Removed your LFG listing.") end
+  ns.Refresh()
+end
+
+function ns.InviteFromLfg(name, targetSlot)
+  name = ns.Canonical(name)
+  if name == "" or name == ns.me then return end
+  if ns.session and ns.session.mySlot then
+    if ns.IsPartyLeaderInSession() then
+      ns.InviteToSlot(name, targetSlot)
+    else
+      ns.SuggestInvite(name, targetSlot)
+    end
+  elseif ns.group.IsLeader() and not ns.group.InRaid() then
+    ns.group.Invite(name)
+    ns.Print(("Invited %s to your party."):format(ns.Display(name)))
+  else
+    UIErrorsFrame:AddExternalErrorMessage("Only a party leader can invite players.")
+  end
+end
+
+function ns.GetLfgPlayers()
+  local out = {}
+  local now = GetTime()
+  local S = ns.session
+  for name, entry in pairs(ns.lfg) do
+    if (entry.isSelf or (entry.expires or 0) > now) and not (S and ns.FindPlayerSlot(name)) then
+      local matches = false
+      if S and S.lfm then
+        matches = ns.NeedsMatch(S.needs, entry.class, entry.role) and BgSetMatches(entry.bgs, S.bg)
+      end
+      entry.matchesSession = matches
+      out[#out + 1] = entry
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.matchesSession ~= b.matchesSession then return a.matchesSession end
+    return (a.since or 0) > (b.since or 0)
+  end)
+  return out
 end
 
 -- Cross-party invites, waitlist invites, overflow, and kicks -----------------------------------------------------
@@ -1223,23 +1573,28 @@ local function UpsertWaitlist(S, entry)
   return true
 end
 
-local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g, h, i, j, k, l, m, n)
+local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p)
   -- Route sync-engine messages directly to Sync.lua first for minimum latency!
   if ns.OnSyncMessage and ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f, g) then
     return
   end
 
-  -- Lobby messages (running sessions directory & browser roster previews)
+  -- Lobby messages (running sessions directory, LFG board & browser roster previews)
   if kind == "SQ" then
     if ns.session and ns.IsSessionHost() and not ns.session.private then
       C_Timer.After(0.2 + math.random() * 0.9, BroadcastDirectory)
+    end
+    if ns.lfgSelf then
+      C_Timer.After(0.3 + math.random() * 1.1, function() BroadcastSelfLfg(true) end)
     end
     return
   elseif kind == "SL" then
     local id = ns.NormalizeSessionId(a)
     if not id then return end
     local prev = ns.directory[id]
-    ns.directory[id] = {
+    local isLfm = (o == "1")
+    local needs = ns.DecodeNeeds(p)
+    local entry = {
       id = id,
       bg = ns.Plain(b),
       maxParties = tonumber(c) == 2 and 2 or 3,
@@ -1254,12 +1609,66 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       status = (l == "queued" or l == "inbg" or l == "queueing") and l or "forming",
       note = ns.Plain(m),
       version = n,
+      lfm = isLfm,
+      needs = needs,
       expires = GetTime() + SESSION_EXPIRE,
       parties = prev and prev.parties or nil,
       rosterAt = prev and prev.rosterAt or nil,
     }
+    ns.directory[id] = entry
+    -- Notify solo LFG player once per 5 minutes when an LFM session matches their role and battleground.
+    if ns.lfgSelf and isLfm and entry.status ~= "inbg" and entry.host ~= ns.me
+      and BgSetMatches(ns.lfgSelf.bgs, entry.bg) and ns.NeedsMatch(needs, ns.class, ns.lfgSelf.role) then
+      local key = "SL:" .. id
+      if not matchNoticedAt[key] or (GetTime() - matchNoticedAt[key]) > MATCH_NOTICE_COOLDOWN then
+        matchNoticedAt[key] = GetTime()
+        local needText = ns.FormatNeedsText(needs, false, false, 3)
+        ns.Print(("%s's %s session is LFM%s. Check the Sessions tab."):format(
+          ns.Display(entry.host), entry.bg, needText ~= "" and (" (" .. needText .. ")") or ""))
+        PlaySound(SOUND_APPLICANT)
+      end
+    end
     ns.CheckVersion(n)
     ns.Refresh()
+    return
+  elseif kind == "LG" then
+    local now = GetTime()
+    local role = (d == "TANK" or d == "HEALER" or d == "DAMAGER" or d == "FC") and d or "DAMAGER"
+    local prev = ns.lfg[sender]
+    local entry = {
+      name = sender,
+      class = a ~= "" and a or nil,
+      level = tonumber(b) or 0,
+      spec = ns.Plain(c),
+      role = role,
+      ilvl = tonumber(e) or 0,
+      rank = tonumber(f) or 0,
+      zone = ns.Plain(g),
+      bgs = DecodeBgSet(h),
+      note = ns.Plain(i),
+      since = prev and prev.since or now,
+      expires = now + LFG_EXPIRE,
+    }
+    ns.lfg[sender] = entry
+    local S = ns.session
+    if S and S.lfm and ns.IsPartyLeaderInSession() and not ns.FindPlayerSlot(sender)
+      and BgSetMatches(entry.bgs, S.bg) and ns.NeedsMatch(S.needs, entry.class, entry.role) then
+      local key = "LG:" .. sender
+      if not matchNoticedAt[key] or (now - matchNoticedAt[key]) > MATCH_NOTICE_COOLDOWN then
+        matchNoticedAt[key] = now
+        local ilvlStr = entry.ilvl > 0 and (", iLvl " .. entry.ilvl) or ""
+        ns.Print(("%s (%s%s) signed up in LFG and matches your session needs."):format(
+          ns.Display(sender), ns.ROLE_NAMES[role] or role, ilvlStr))
+        PlaySound(SOUND_APPLICANT)
+      end
+    end
+    ns.Refresh()
+    return
+  elseif kind == "LGX" then
+    if ns.lfg[sender] then
+      ns.lfg[sender] = nil
+      ns.Refresh()
+    end
     return
   elseif kind == "SD" then
     local id = ns.NormalizeSessionId(a)
@@ -1300,6 +1709,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     local slot = tonumber(d)
     if not (id and slot) then return end
     if ns.session and ns.session.id == id then
+      if ns.lfgSelf then ns.StopLfg(true) end
       ns.session.pendingJoin = false
       ns.session.mySlot = slot
       ns.session.bg = b ~= "" and b or ns.session.bg
@@ -1310,6 +1720,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       ns.Refresh()
       return
     end
+    if ns.lfgSelf then ns.StopLfg(true) end
     local S = NewSessionObject(id, {
       host = f ~= "" and ns.Canonical(f) or sender,
       bg = b ~= "" and b or nil,
@@ -1448,6 +1859,8 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     S.maxParties = tonumber(d) == 2 and 2 or 3
     S.private = (e == "1")
     S.note = ns.Plain(f)
+    if j ~= nil then S.lfm = (j == "1") end
+    if k ~= nil then S.needs = ns.DecodeNeeds(k) end
     local leaders = { g, h, i }
     local wasMySlot = S.mySlot
     S.mySlot = nil
@@ -1465,6 +1878,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       local foundSlot = ns.FindPlayerSlot(ns.me)
       if foundSlot then S.mySlot = foundSlot end
     end
+    if S.mySlot and ns.lfgSelf then ns.StopLfg(true) end
     if S.mySlot and S.mySlot ~= wasMySlot and ns.IsPartyLeaderInSession() then
       ns.QueuePartyInspects()
       ns.ReportOwnParty(true)
@@ -1584,6 +1998,7 @@ ns.OnAddonMessage = OnSessionMessage
 
 function ns.OnLobbyReady()
   ns.SendLobby("SQ", "SQ")
+  if ns.lfgSelf then BroadcastSelfLfg(true) end
 end
 
 function ns.OnSessionChannelReady()
@@ -1602,6 +2017,11 @@ end
 function ns.OnSelfProfileChanged()
   if ns.session and ns.IsPartyLeaderInSession() then
     ns.ReportOwnParty()
+  end
+  if ns.lfgSelf then
+    ns.lfgSelf.role = ns.GetMyRole()
+    ns.lfgForm.role = ns.lfgSelf.role
+    BroadcastSelfLfg(true)
   end
 end
 
@@ -1625,7 +2045,7 @@ function ns.RestoreSavedSession()
   if saved.host == ns.me and ns.group.IsLeader() and not ns.group.InRaid() then
     ns.CreateSession({
       id = saved.id, bg = saved.bg, maxParties = saved.maxParties,
-      private = saved.private, note = saved.note,
+      private = saved.private, lfm = saved.lfm, needs = saved.needs, note = saved.note,
     })
   else
     ns.JoinSessionById(saved.id, ns.group.IsLeader() and not ns.group.InRaid(), saved.note)
@@ -1700,6 +2120,9 @@ end)
 -- Events ---------------------------------------------------------------------------------------------------------
 
 local function OnRosterChanged()
+  if ns.lfgSelf and ns.group.InGroup() then
+    ns.StopLfg(true)
+  end
   local S = ns.session
   if S and S.inBattle then return CountInside(false) end
   if not S then return ns.Refresh() end
@@ -1752,6 +2175,11 @@ events:SetScript("OnEvent", function(_, event)
       if ns.ResetSyncState then ns.ResetSyncState() end
     end
     ns.Refresh()
+  elseif event == "ZONE_CHANGED_NEW_AREA" then
+    if ns.lfgSelf then
+      BroadcastSelfLfg(true)
+      ns.Refresh()
+    end
   elseif event:find("^READY_CHECK") then
     OnReadyCheckEvent(event)
   end
@@ -1822,5 +2250,30 @@ EventUtil.ContinueOnPlayerLogin(function()
   events:RegisterEvent("READY_CHECK_CONFIRM")
   events:RegisterEvent("READY_CHECK_FINISHED")
   events:RegisterEvent("UNIT_CONNECTION")
+  events:RegisterEvent("ZONE_CHANGED_NEW_AREA")
   events:RegisterUnitEvent("UNIT_AURA", "player", "party1", "party2", "party3", "party4")
+  C_Timer.NewTicker(30, function()
+    local now = GetTime()
+    local changed = false
+    if ns.lfgSelf then
+      if ns.group.InGroup() or (now - (ns.lfgSelf.since or 0)) >= LFG_MAX_AGE then
+        ns.StopLfg(true)
+      else
+        BroadcastSelfLfg(false)
+      end
+    end
+    for name, entry in pairs(ns.lfg) do
+      if not entry.isSelf and not entry.isTest and (entry.expires or 0) < now then
+        ns.lfg[name] = nil
+        changed = true
+      end
+    end
+    for id, entry in pairs(ns.directory) do
+      if not entry.isSelf and not entry.isTest and entry.expires and entry.expires < now then
+        ns.directory[id] = nil
+        changed = true
+      end
+    end
+    if changed then ns.Refresh() end
+  end)
 end)

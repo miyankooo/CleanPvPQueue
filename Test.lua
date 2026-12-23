@@ -228,6 +228,12 @@ local function SeedTestDirectory(bg)
     playerCount = 4,
     tanks = 0, healers = 2, dps = 2, waitCount = 1,
     status = "forming",
+    lfm = true,
+    needs = {
+      { role = "HEALER", class = "ANY", count = 1 },
+      { role = "FC", class = "DRUID", count = 1 },
+      { role = "DAMAGER", class = "MAGE", count = 1 },
+    },
     note = "Discord voice, chill games",
     version = ns.VERSION,
     expires = now + 600,
@@ -245,6 +251,8 @@ local function SeedTestDirectory(bg)
     playerCount = 15,
     tanks = 1, healers = 4, dps = 10, waitCount = 3,
     status = "queued",
+    lfm = false,
+    needs = {},
     note = "Full premade, bench open",
     version = ns.VERSION,
     expires = now + 600,
@@ -252,6 +260,35 @@ local function SeedTestDirectory(bg)
     rosterAt = now,
     isTest = true,
   }
+end
+
+local function SeedTestLfg()
+  local now = GetTime()
+  local entries = {
+    {
+      name = "Talia-Moonbrook", class = "DRUID", level = 60, spec = "Feral Combat", role = "FC",
+      ilvl = 65, rank = 11, zone = "Stormwind City", bgs = { ["Warsong Gulch"] = true, ["Darkspear Islands"] = true },
+      note = "Experienced FC, voice ready", since = now - 90, expires = now + 600, isTest = true,
+    },
+    {
+      name = "Aiden-Lightwell", class = "PRIEST", level = 60, spec = "Discipline", role = "HEALER",
+      ilvl = 66, rank = 10, zone = "Ironforge", bgs = nil,
+      note = "Dispel + PI", since = now - 240, expires = now + 600, isTest = true,
+    },
+    {
+      name = "Garrick-Blackrock", class = "WARRIOR", level = 60, spec = "Protection", role = "TANK",
+      ilvl = 64, rank = 8, zone = "Wetlands", bgs = { ["Arathi Basin"] = true },
+      note = "Flag defense", since = now - 420, expires = now + 600, isTest = true,
+    },
+    {
+      name = "Soren-Dalaran", class = "MAGE", level = 60, spec = "Frost", role = "DAMAGER",
+      ilvl = 63, rank = 9, zone = "Stormwind City", bgs = { ["Warsong Gulch"] = true, ["Arathi Basin"] = true },
+      note = "Sheep + peel", since = now - 30, expires = now + 600, isTest = true,
+    },
+  }
+  for _, e in ipairs(entries) do
+    ns.lfg[e.name] = e
+  end
 end
 
 local function StartTest(maxParties)
@@ -266,11 +303,17 @@ local function StartTest(maxParties)
   local bg = (openBg and openBg ~= "") and openBg or ns.Battlegrounds()[1]
 
   SeedTestDirectory(bg)
+  SeedTestLfg()
   local S = ns.CreateSession({
     id = "CPQ-test-wolf-running",
     bg = bg,
     maxParties = maxParties,
     private = false,
+    lfm = true,
+    needs = {
+      { role = "HEALER", class = "ANY", count = 1 },
+      { role = "FC", class = "DRUID", count = 1 },
+    },
     note = "Solo test session",
   })
   if not S then return end
@@ -291,7 +334,7 @@ local function StartTest(maxParties)
   ns.Open()
   ns.SelectTab(2)
   ns.Print(("Solo test mode active (%dx5 %s, zero real network traffic). Open any battlemaster and press Start Queue."):format(maxParties, bg))
-  ns.Print("Test commands: /cpq test yes, /cpq test no, /cpq test suggest, /cpq test kick, /cpq test ready, /cpq test 3, /cpq test off.")
+  ns.Print("Test commands: /cpq test yes, /cpq test no, /cpq test solo, /cpq test suggest, /cpq test kick, /cpq test ready, /cpq test 3, /cpq test off.")
 end
 
 local function StopTest()
@@ -301,9 +344,13 @@ local function StopTest()
   end
   active = false
   ns.testMode = false
+  if ns.lfgSelf then ns.StopLfg(true) end
   if ns.session then ns.LeaveSession(true) end
   for id, e in pairs(ns.directory) do
     if e.isTest then ns.directory[id] = nil end
+  end
+  for name, e in pairs(ns.lfg) do
+    if e.isTest then ns.lfg[name] = nil end
   end
   for _, tpl in pairs(mockLeaders) do ns.peers[tpl.leader] = nil end
   RestoreInterceptors()
@@ -327,6 +374,11 @@ function ns.HandleTestCommand(arg)
     if ns.attempt and ns.session and ns.attempt.c[ns.session.mySlot or 1] then
       SendMockPopVotes(ns.attempt.id, ns.attempt.c[ns.session.mySlot or 1], popOutcome)
     end
+  elseif arg == "solo" then
+    if not active then StartTest(2) end
+    if ns.session then ns.LeaveSession(true) end
+    if ns.SelectTab then ns.SelectTab(3) end
+    ns.Print("Test mode switched to solo LFG view (zero real network traffic).")
   elseif arg == "suggest" then
     if not active then StartTest(2) end
     if ns.session then
@@ -344,6 +396,6 @@ function ns.HandleTestCommand(arg)
       ns.Print("Simulated ready-check responses on partner parties.")
     end
   else
-    ns.Print("Usage: /cpq test [2|3|yes|no|suggest|kick|ready|off].")
+    ns.Print("Usage: /cpq test [2|3|solo|yes|no|suggest|kick|ready|off].")
   end
 end

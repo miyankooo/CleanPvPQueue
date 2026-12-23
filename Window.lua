@@ -42,8 +42,8 @@ local OK_MARK = CreateAtlasMarkup("common-icon-checkmark", 16, 16)
 local BAD_MARK = CreateAtlasMarkup("common-icon-redx", 16, 16)
 local READY_MARKS = { r = "UI-LFG-ReadyMark", n = "UI-LFG-DeclineMark", w = "UI-LFG-PendingMark" }
 
-local window, atticStatus, tab1, tab2, activeTab
-local sessionsPane, activePane, joinPane
+local window, atticStatus, tab1, tab2, tab3, activeTab
+local sessionsPane, activePane, lfgPane, joinPane
 local copyDialog, createDialog
 
 -- Helpers --------------------------------------------------------------------------------------------------------
@@ -69,6 +69,33 @@ local function CreateButton(parent, label, width, height)
   b:SetText(label or "")
   b:SetSize(width or 128, height or ROW)
   b:SetMotionScriptsWhileDisabled(true)
+  return b
+end
+
+local function CreateWhisperButton(parent, width)
+  -- Taint-free whisper button (design.md Controls: Whisper button, verified on 1.60.1 build 71542).
+  local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate, InlineHyperlinkFrameTemplate")
+  b:SetSize(width or 72, ROW)
+  b:SetText(WHISPER)
+  b:SetScript("OnHyperlinkEnter", nil)
+  b:SetScript("OnHyperlinkLeave", nil)
+  b.link = b:CreateFontString(nil, "OVERLAY", "Game30Font")
+  b.link:SetAllPoints()
+  b.link:SetAlpha(0)
+  b.SetTarget = function(self, name)
+    self.targetName = name
+    if name and name ~= "" then
+      self.link:SetText(GetPlayerLink(name, WHISPER .. " " .. WHISPER .. " " .. WHISPER))
+    else
+      self.link:SetText("")
+    end
+  end
+  HookTooltip(b, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, WHISPER)
+    if self.targetName then
+      GameTooltip_AddNormalLine(tooltip, ("Opens a whisper to %s."):format(ns.Display(self.targetName)))
+    end
+  end)
   return b
 end
 
@@ -337,15 +364,39 @@ local function BuildCreateDialog()
   priv.Text:ClearAllPoints()
   priv.Text:SetPoint("LEFT", priv, "RIGHT", 4, 0)
   priv.Text:SetText("Private Session")
-  priv:SetHitRectInsets(0, -math.ceil(priv.Text:GetStringWidth() + 4), 0, 0)
-  priv:SetScript("OnClick", function(self)
-    ns.form.private = self:GetChecked() and true or false
-  end)
+  local privW = math.ceil(priv.Text:GetStringWidth() + 4)
+  priv:SetHitRectInsets(0, -privW, 0, 0)
   HookTooltip(priv, function(tooltip)
     GameTooltip_SetTitle(tooltip, "Private Session")
     GameTooltip_AddNormalLine(tooltip, "Hides this session from Ongoing Sessions. Only players with the session ID can join.")
   end)
   dialog.priv = priv
+
+  local lfmCb = CreateFrame("CheckButton", nil, dialog, "CheckboxWithLabelTemplate")
+  lfmCb:SetSize(24, 24)
+  local lfmX = DIALOG_SIDE + math.ceil((24 + privW + PADDING) / 8) * 8
+  lfmCb:SetPoint("TOPLEFT", lfmX, -208)
+  lfmCb.Text:SetFontObject(GameFontHighlight)
+  lfmCb.Text:ClearAllPoints()
+  lfmCb.Text:SetPoint("LEFT", lfmCb, "RIGHT", 4, 0)
+  lfmCb.Text:SetText("Mark as LFM")
+  lfmCb:SetHitRectInsets(0, -math.ceil(lfmCb.Text:GetStringWidth() + 4), 0, 0)
+  lfmCb:SetScript("OnClick", function(self)
+    ns.form.lfm = self:GetChecked() and true or false
+  end)
+  HookTooltip(lfmCb, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Mark as LFM")
+    GameTooltip_AddNormalLine(tooltip, "Shows this session as looking for more players so others know they can apply.")
+  end)
+  dialog.lfmCb = lfmCb
+
+  priv:SetScript("OnClick", function(self)
+    ns.form.private = self:GetChecked() and true or false
+    if ns.form.private then
+      ns.form.lfm = false
+      lfmCb:SetChecked(false)
+    end
+  end)
 
   -- Section 4: Note
   local noteHeading = CreateText(dialog, GameFontNormal)
@@ -372,6 +423,7 @@ local function BuildCreateDialog()
       bg = ns.form.bg or ns.Battlegrounds()[1],
       maxParties = ns.form.maxParties,
       private = ns.form.private,
+      lfm = ns.form.lfm,
       note = ns.form.note,
     })
   end
@@ -399,6 +451,7 @@ local function ShowCreateDialog()
   createDialog.bgDD:GenerateMenu()
   createDialog.SyncRadios()
   createDialog.priv:SetChecked(ns.form.private == true)
+  createDialog.lfmCb:SetChecked(ns.form.lfm ~= false)
   createDialog.noteBox:SetText(ns.form.note or "")
   createDialog:Show()
 end
@@ -439,11 +492,13 @@ local detailUsed = { header = 0, member = 0, note = 0 }
 local selectedSessionId = nil
 local lobbyBar = {}
 
-local function StatusLabel(status)
+local function StatusLabel(status, isLfm)
   if status == "inbg" then return GRAY_FONT_COLOR:WrapTextInColorCode("In Battleground") end
-  if status == "queued" then return NORMAL_FONT_COLOR:WrapTextInColorCode("In Queue") end
+  if status == "queued" then
+    return isLfm and GREEN_FONT_COLOR:WrapTextInColorCode("LFM (In Queue)") or NORMAL_FONT_COLOR:WrapTextInColorCode("In Queue")
+  end
   if status == "queueing" then return YELLOW_FONT_COLOR:WrapTextInColorCode("Queueing") end
-  return GREEN_FONT_COLOR:WrapTextInColorCode("Forming")
+  return isLfm and GREEN_FONT_COLOR:WrapTextInColorCode("LFM") or GRAY_FONT_COLOR:WrapTextInColorCode("Forming")
 end
 
 local function BuildSessionsPane(win, parent)
@@ -552,8 +607,13 @@ local function BuildSessionsPane(win, parent)
   detailBody.meta:SetPoint("TOPRIGHT", -PADDING, -20)
   detailBody.meta:SetWordWrap(false)
 
+  detailBody.needs = CreateText(detailBody, GameFontHighlight)
+  detailBody.needs:SetPoint("TOPLEFT", PADDING, -40)
+  detailBody.needs:SetPoint("TOPRIGHT", -PADDING, -40)
+  detailBody.needs:SetWordWrap(false)
+
   detailBody.joinChatBtn = CreateButton(detailBody, "Join Chat", 88)
-  detailBody.joinChatBtn:SetPoint("TOPRIGHT", -PADDING, -36)
+  detailBody.joinChatBtn:SetPoint("TOPRIGHT", -PADDING, -60)
   HookTooltip(detailBody.joinChatBtn, function(tooltip)
     local e = selectedSessionId and ns.directory[selectedSessionId]
     if not e then return end
@@ -569,12 +629,12 @@ local function BuildSessionsPane(win, parent)
   end)
 
   detailBody.note = CreateText(detailBody, GameFontDisable)
-  detailBody.note:SetPoint("LEFT", detailBody, "TOPLEFT", PADDING, -48)
+  detailBody.note:SetPoint("LEFT", detailBody, "TOPLEFT", PADDING, -72)
   detailBody.note:SetPoint("RIGHT", detailBody.joinChatBtn, "LEFT", -GAP, 0)
   detailBody.note:SetWordWrap(false)
 
   local detailScroll = CreateFrame("ScrollFrame", nil, detailBody, "ScrollFrameTemplate")
-  detailScroll:SetPoint("TOPLEFT", PADDING, -64)
+  detailScroll:SetPoint("TOPLEFT", PADDING, -92)
   detailScroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), ROW + GAP)
   detailScroll.ScrollBar:SetHideIfUnscrollable(true)
   detailScroll.content = CreateFrame("Frame", nil, detailScroll)
@@ -654,6 +714,10 @@ local function AcquireSessionRow(index)
     GameTooltip_AddColoredDoubleLine(GameTooltip, "Players", ("%d of %d (%d of %d parties)"):format(
       e.playerCount or 0, e.maxParties * 5, e.partyCount or 0, e.maxParties), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
     GameTooltip_AddColoredDoubleLine(GameTooltip, "Host", ns.Display(e.host), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    if e.lfm then
+      local needStr = ns.FormatNeedsText(e.needs, false, false)
+      GameTooltip_AddColoredDoubleLine(GameTooltip, "Looking for", needStr ~= "" and needStr or "Any role", NORMAL_FONT_COLOR, GREEN_FONT_COLOR)
+    end
     GameTooltip_AddInstructionLine(GameTooltip, "Click to inspect parties and members.")
     GameTooltip:Show()
   end)
@@ -758,7 +822,7 @@ local function RefreshSelectedSessionDetail(entry, canLeadParty)
   local full = (entry.playerCount or 0) >= maxPlayers
   body.title:SetText(("%s, %dx5  %s"):format(
     entry.bg or BATTLEGROUND, entry.maxParties, HIGHLIGHT_FONT_COLOR:WrapTextInColorCode(entry.id)))
-  body.status:SetText(StatusLabel(entry.status))
+  body.status:SetText(StatusLabel(entry.status, entry.lfm))
 
   local roleText = ("%s %d  %s %d  %s %d"):format(
     ns.RoleIconMarkup("TANK", 16), entry.tanks or 0,
@@ -768,6 +832,17 @@ local function RefreshSelectedSessionDetail(entry, canLeadParty)
   local hostText = ns.ClassColored(entry.hostClass, ns.Display(entry.host)) .. LEADER_CROWN
   body.meta:SetText(("%d of %d players%s   %s   Host: %s"):format(
     entry.playerCount or 0, maxPlayers, waitText, roleText, hostText))
+
+  if entry.lfm then
+    local needRich = ns.FormatNeedsText(entry.needs, true, true)
+    if needRich ~= "" then
+      body.needs:SetText(NORMAL_FONT_COLOR:WrapTextInColorCode("Looking for: ") .. needRich)
+    else
+      body.needs:SetText(NORMAL_FONT_COLOR:WrapTextInColorCode("Looking for: ") .. GREEN_FONT_COLOR:WrapTextInColorCode("Open to any role"))
+    end
+  else
+    body.needs:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Not marked LFM. You can still apply or join the bench."))
+  end
 
   local chanName = ns.SessionChannelName(entry.id) or ""
   local chanNum = ns.GetChannelNumberForSession(entry.id)
@@ -911,6 +986,7 @@ local function RefreshSessionsPane()
   end
   table.sort(list, function(a, b)
     if (a.isSelf == true) ~= (b.isSelf == true) then return a.isSelf == true end
+    if (a.lfm == true) ~= (b.lfm == true) then return a.lfm == true end
     return a.id < b.id
   end)
 
@@ -937,11 +1013,16 @@ local function RefreshSessionsPane()
     row.line:SetAlpha(selected and 0.20 or 0)
 
     row.top:SetText(("%s, %dx5"):format(e.bg or BATTLEGROUND, e.maxParties))
-    row.right:SetText(StatusLabel(e.status))
+    row.right:SetText(StatusLabel(e.status, e.lfm))
 
     local maxPlayers = e.maxParties * ns.PARTY_SIZE
-    local waitStr = (e.waitCount or 0) > 0 and (", %d bench"):format(e.waitCount) or ""
-    row.bottom:SetText(("%d/%d players%s"):format(e.playerCount or 0, maxPlayers, waitStr))
+    local needCompact = e.lfm and ns.FormatNeedsText(e.needs, false, false, 2) or ""
+    if needCompact ~= "" then
+      row.bottom:SetText(("%d/%d, Need %s"):format(e.playerCount or 0, maxPlayers, needCompact))
+    else
+      local waitStr = (e.waitCount or 0) > 0 and (", %d bench"):format(e.waitCount) or ""
+      row.bottom:SetText(("%d/%d players%s"):format(e.playerCount or 0, maxPlayers, waitStr))
+    end
     row.bottomRight:SetText(("%s%d %s%d %s%d"):format(
       ns.RoleIconMarkup("TANK", 16), e.tanks or 0,
       ns.RoleIconMarkup("HEALER", 16), e.healers or 0,
@@ -1020,6 +1101,20 @@ local function OpenHostEditMenu(owner)
       GameTooltip_AddNormalLine(tooltip, "Expands this session to three parties of 5.")
     end)
     root:CreateDivider()
+    local lfm = root:CreateCheckbox("Mark Session as LFM", function() return S.lfm == true end, function()
+      ns.SetSessionLfm(not S.lfm)
+    end)
+    lfm:SetTooltip(function(tooltip)
+      GameTooltip_SetTitle(tooltip, "Mark Session as LFM")
+      GameTooltip_AddNormalLine(tooltip, "Shows this session as looking for more players in Ongoing Sessions and highlights matching LFG players.")
+    end)
+    local editNeeds = root:CreateButton("Edit Needed Roles", function()
+      ns.SelectTab(3)
+    end)
+    editNeeds:SetTooltip(function(tooltip)
+      GameTooltip_SetTitle(tooltip, "Edit Needed Roles")
+      GameTooltip_AddNormalLine(tooltip, "Opens the LFG tab to choose which roles and classes your session needs.")
+    end)
     local priv = root:CreateCheckbox("Private Session", function() return S.private == true end, function()
       ns.SetSessionPrivate(not S.private)
     end)
@@ -1685,13 +1780,17 @@ local function RefreshActivePane()
   local chanNum = ns.GetSessionChannelNumber()
   activePane.joinChatBtn:SetText(chanNum > 0 and ("Chat /%d"):format(chanNum) or "Join Chat")
 
-  local pCnt, plyrCnt, t, h, d = ns.SessionCounts(S)
+  local pCnt, plyrCnt, t, h, d, fc = ns.SessionCounts(S)
   activePane.idText:SetText(("%s (%dx5)"):format(S.id, S.maxParties))
-  activePane.compText:SetText(("%s %d  %s %d  %s %d   (%d/%d)"):format(
-    ns.RoleIconMarkup("TANK", 16), t,
-    ns.RoleIconMarkup("HEALER", 16), h,
-    ns.RoleIconMarkup("DAMAGER", 16), d,
-    plyrCnt, S.maxParties * ns.PARTY_SIZE))
+  local compParts = {
+    ("%s %d"):format(ns.RoleIconMarkup("TANK", 16), t),
+    ("%s %d"):format(ns.RoleIconMarkup("HEALER", 16), h),
+    ("%s %d"):format(ns.RoleIconMarkup("DAMAGER", 16), d),
+  }
+  if (fc or 0) > 0 then
+    compParts[#compParts + 1] = ("%s %d"):format(ns.RoleIconMarkup("FC", 16), fc)
+  end
+  activePane.compText:SetText(("%s   (%d/%d)"):format(table.concat(compParts, "  "), plyrCnt, S.maxParties * ns.PARTY_SIZE))
   activePane.roleDD:GenerateMenu()
 
   -- Banner: pending kick OR invite suggestion OR in BG OR active verdict/countdown OR compact readiness strip
@@ -1971,6 +2070,720 @@ local function RefreshActivePane()
   end
 end
 
+-- Tab 3: LFG Pane (Solo Sign-Up / Session Recruiting LFM + Players Looking) --------------------------------------
+
+local LFG_LEFT_W = BROWSER_LIST_W -- 360
+local LFG_RIGHT_X = BROWSER_DETAIL_X -- 368
+local LFG_RIGHT_W = BROWSER_DETAIL_W -- 536
+local LFG_COL_H = INSET_H - 2 * PADDING -- 440
+
+local lfgBar = {}
+local lfgRows = {}
+local needRows = {}
+local lfgFilter = { role = "ALL", matchesOnly = false }
+local needDraft = { role = "HEALER", class = "ANY" }
+
+local NEED_ROLES = {
+  { key = "HEALER", label = HEALER },
+  { key = "DAMAGER", label = DAMAGER },
+  { key = "TANK", label = TANK },
+  { key = "FC", label = "Flag Carrier" },
+  { key = "ANY", label = "Any Role" },
+}
+
+local function NeedRoleName(role)
+  for _, def in ipairs(NEED_ROLES) do
+    if def.key == role then return def.label end
+  end
+  return "Any Role"
+end
+
+local function BuildLfgPane(win, parent)
+  local pane = CreateFrame("Frame", nil, parent)
+  pane:SetAllPoints()
+  pane:Hide()
+
+  -- Left column (360 px): Solo LFG Sign-Up when not in a session, or Session Recruiting (LFM) when in a session.
+  local leftCol = CreateFrame("Frame", nil, pane)
+  leftCol:SetPoint("TOPLEFT", 0, 0)
+  leftCol:SetSize(LFG_LEFT_W, INSET_H)
+
+  local vDiv = CreateVerticalDivider(pane)
+  vDiv:SetPoint("TOPLEFT", LFG_LEFT_W + 3, -PADDING)
+  vDiv:SetHeight(LFG_COL_H)
+
+  -- Left View A: Solo Sign-Up
+  local solo = CreateFrame("Frame", nil, leftCol)
+  solo:SetAllPoints()
+  pane.solo = solo
+
+  local soloTitle = CreateText(solo, GameFontNormal)
+  soloTitle:SetPoint("TOPLEFT", PADDING, -PADDING)
+  soloTitle:SetText("Sign Up for Premades")
+
+  local soloDiv = CreateHorizontalDivider(solo)
+  soloDiv:SetPoint("TOPLEFT", PADDING, -32)
+  soloDiv:SetPoint("TOPRIGHT", -PADDING, -32)
+
+  local roleHdr = CreateText(solo, GameFontNormal)
+  roleHdr:SetPoint("TOPLEFT", PADDING, -44)
+  roleHdr:SetText(ROLE)
+
+  solo.roleRadios = {}
+  local rTank = CreateRadio(solo, ns.ROLE_NAMES.TANK)
+  local rHealer = CreateRadio(solo, ns.ROLE_NAMES.HEALER)
+  local rDps = CreateRadio(solo, ns.ROLE_NAMES.DAMAGER)
+  local rFc = CreateRadio(solo, ns.ROLE_NAMES.FC)
+  local leftColSpan = math.max(rTank.text:GetStringWidth(), rDps.text:GetStringWidth())
+  local roleCol2 = math.ceil((28 + leftColSpan + PADDING) / 8) * 8
+  rTank:SetPoint("LEFT", solo, "TOPLEFT", PADDING + 3, -72)
+  rHealer:SetPoint("LEFT", solo, "TOPLEFT", PADDING + roleCol2 + 3, -72)
+  rDps:SetPoint("LEFT", solo, "TOPLEFT", PADDING + 3, -104)
+  rFc:SetPoint("LEFT", solo, "TOPLEFT", PADDING + roleCol2 + 3, -104)
+
+  local radioMap = { TANK = rTank, HEALER = rHealer, DAMAGER = rDps, FC = rFc }
+  for roleKey, radio in pairs(radioMap) do
+    solo.roleRadios[roleKey] = radio
+    radio:SetScript("OnClick", function()
+      PlaySound(SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON)
+      ns.lfgForm.role = roleKey
+      ns.SetMyRole(roleKey)
+      if ns.IsLfgActive() then ns.StartLfg({ role = roleKey }) end
+      ns.Refresh()
+    end)
+    HookTooltip(radio, function(tooltip)
+      GameTooltip_SetTitle(tooltip, ns.ROLE_NAMES[roleKey])
+      GameTooltip_AddNormalLine(tooltip, "Sets the role leaders see on your LFG listing.")
+    end)
+  end
+
+  local bgHdr = CreateText(solo, GameFontNormal)
+  bgHdr:SetPoint("TOPLEFT", PADDING, -132)
+  bgHdr:SetText(BATTLEGROUND)
+
+  solo.bgChecks = {}
+  for idx, bgName in ipairs(ns.Battlegrounds()) do
+    if idx <= 3 then
+      local cb = CreateFrame("CheckButton", nil, solo, "CheckboxWithLabelTemplate")
+      cb:SetSize(24, 24)
+      cb:SetPoint("TOPLEFT", PADDING, -156 - (idx - 1) * 32)
+      cb.Text:SetFontObject(GameFontHighlight)
+      cb.Text:ClearAllPoints()
+      cb.Text:SetPoint("LEFT", cb, "RIGHT", 4, 0)
+      cb.Text:SetText(bgName)
+      cb:SetHitRectInsets(0, -math.ceil(cb.Text:GetStringWidth() + 4), 0, 0)
+      cb.bgName = bgName
+      cb:SetScript("OnClick", function(self)
+        ns.lfgForm.bgs[bgName] = self:GetChecked() and true or nil
+        if ns.IsLfgActive() then ns.StartLfg({ bgs = ns.lfgForm.bgs }) end
+        ns.Refresh()
+      end)
+      HookTooltip(cb, function(tooltip)
+        GameTooltip_SetTitle(tooltip, bgName)
+        GameTooltip_AddNormalLine(tooltip, "Shows this battleground on your LFG listing. Leave all unchecked for any battleground.")
+      end)
+      solo.bgChecks[#solo.bgChecks + 1] = cb
+    end
+  end
+
+  local bgHint = CreateText(solo, GameFontDisable)
+  bgHint:SetPoint("TOPLEFT", PADDING, -252)
+  bgHint:SetPoint("TOPRIGHT", -PADDING, -252)
+  bgHint:SetText("Leave all unchecked for any battleground.")
+
+  local noteHdr = CreateText(solo, GameFontNormal)
+  noteHdr:SetPoint("TOPLEFT", PADDING, -276)
+  noteHdr:SetText(LABEL_NOTE)
+
+  solo.noteBox = CreateHintBox(solo, "Optional note (voice, exp).", LFG_LEFT_W - 2 * PADDING - 10)
+  solo.noteBox:SetPoint("LEFT", solo, "TOPLEFT", PADDING + 5, -308)
+  solo.noteBox:SetMaxLetters(32)
+  solo.noteBox:SetScript("OnTextChanged", function(self, userInput)
+    if userInput then ns.lfgForm.note = strtrim(self:GetText() or "") end
+  end)
+  solo.noteBox:SetScript("OnEnterPressed", function(self)
+    ns.lfgForm.note = strtrim(self:GetText() or "")
+    self:ClearFocus()
+    if ns.IsLfgActive() then ns.StartLfg({ note = ns.lfgForm.note }) end
+  end)
+  solo.noteBox:SetScript("OnEscapePressed", EditBox_ClearFocus)
+  HookTooltip(solo.noteBox, function(tooltip)
+    GameTooltip_SetTitle(tooltip, LABEL_NOTE)
+    GameTooltip_AddNormalLine(tooltip, "Shown on your LFG row so party leaders know your experience or voice status.")
+  end)
+
+  local prevHdr = CreateText(solo, GameFontNormal)
+  prevHdr:SetPoint("TOPLEFT", PADDING, -340)
+  prevHdr:SetText("Your Listing")
+
+  local prevDiv = CreateHorizontalDivider(solo)
+  prevDiv:SetPoint("TOPLEFT", PADDING, -356)
+  prevDiv:SetPoint("TOPRIGHT", -PADDING, -356)
+
+  solo.previewTop = CreateText(solo, GameFontHighlight)
+  solo.previewTop:SetPoint("TOPLEFT", PADDING, -368)
+  solo.previewTop:SetPoint("TOPRIGHT", -PADDING, -368)
+  solo.previewTop:SetWordWrap(false)
+
+  solo.previewSub = CreateText(solo, GameFontDisable)
+  solo.previewSub:SetPoint("TOPLEFT", PADDING, -388)
+  solo.previewSub:SetPoint("TOPRIGHT", -PADDING, -388)
+  solo.previewSub:SetWordWrap(false)
+
+  solo.statusText = CreateText(solo, GameFontHighlight)
+  solo.statusText:SetPoint("TOPLEFT", PADDING, -412)
+  solo.statusText:SetPoint("TOPRIGHT", -PADDING, -412)
+  solo.statusText:SetWordWrap(false)
+
+  -- Left View B: Session Recruiting (LFM & Needed Roles/Classes)
+  local rec = CreateFrame("Frame", nil, leftCol)
+  rec:SetAllPoints()
+  rec:Hide()
+  pane.recruit = rec
+
+  local recTitle = CreateText(rec, GameFontNormal)
+  recTitle:SetPoint("TOPLEFT", PADDING, -PADDING)
+  recTitle:SetText("Session Recruiting")
+
+  local recDiv = CreateHorizontalDivider(rec)
+  recDiv:SetPoint("TOPLEFT", PADDING, -32)
+  recDiv:SetPoint("TOPRIGHT", -PADDING, -32)
+
+  rec.lfmCheck = CreateFrame("CheckButton", nil, rec, "CheckboxWithLabelTemplate")
+  rec.lfmCheck:SetSize(24, 24)
+  rec.lfmCheck:SetPoint("TOPLEFT", PADDING, -44)
+  rec.lfmCheck.Text:SetFontObject(GameFontHighlight)
+  rec.lfmCheck.Text:ClearAllPoints()
+  rec.lfmCheck.Text:SetPoint("LEFT", rec.lfmCheck, "RIGHT", 4, 0)
+  rec.lfmCheck.Text:SetText("Mark Session as LFM")
+  rec.lfmCheck:SetHitRectInsets(0, -math.ceil(rec.lfmCheck.Text:GetStringWidth() + 4), 0, 0)
+  rec.lfmCheck:SetMotionScriptsWhileDisabled(true)
+  rec.lfmCheck:SetScript("OnClick", function(self)
+    ns.SetSessionLfm(self:GetChecked() and true or false)
+  end)
+  HookTooltip(rec.lfmCheck, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, "Mark Session as LFM")
+    GameTooltip_AddNormalLine(tooltip, "Advertises your session as looking for more players on Sessions and highlights matching LFG players.")
+    if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, "Only the session host can change LFM settings.") end
+  end)
+
+  rec.lfmHint = CreateText(rec, GameFontDisable)
+  rec.lfmHint:SetPoint("TOPLEFT", PADDING, -72)
+  rec.lfmHint:SetPoint("TOPRIGHT", -PADDING, -72)
+  rec.lfmHint:SetSpacing(4)
+  rec.lfmHint:SetText("Shows what your session needs so solo players know they can apply.")
+
+  local needsHdr = CreateText(rec, GameFontNormal)
+  needsHdr:SetPoint("TOPLEFT", PADDING, -116)
+  needsHdr:SetText("Needed Roles and Classes")
+
+  local needsDiv = CreateHorizontalDivider(rec)
+  needsDiv:SetPoint("TOPLEFT", PADDING, -132)
+  needsDiv:SetPoint("TOPRIGHT", -PADDING, -132)
+
+  rec.roleDD = CreateDropdown(rec, 128)
+  rec.roleDD:SetPoint("TOPLEFT", PADDING, -144)
+  rec.roleDD:SetupMenu(function(_, root)
+    root:CreateTitle(ROLE)
+    for _, def in ipairs(NEED_ROLES) do
+      local text = def.key ~= "ANY" and (ns.RoleIconMarkup(def.key, 16) .. " " .. def.label) or def.label
+      local radio = root:CreateRadio(text, function() return needDraft.role == def.key end, function()
+        needDraft.role = def.key
+        rec.roleDD:GenerateMenu()
+      end)
+      radio:SetTooltip(function(tooltip)
+        GameTooltip_SetTitle(tooltip, def.label)
+        GameTooltip_AddNormalLine(tooltip, "Selects this role for the next needed slot.")
+      end)
+    end
+  end)
+  rec.roleDD:SetSelectionText(function()
+    if needDraft.role ~= "ANY" then
+      return ns.RoleIconMarkup(needDraft.role, 16) .. " " .. NeedRoleName(needDraft.role)
+    end
+    return NeedRoleName(needDraft.role)
+  end)
+  HookTooltip(rec.roleDD, function(tooltip)
+    GameTooltip_SetTitle(tooltip, ROLE)
+    GameTooltip_AddNormalLine(tooltip, "Picks the role your session needs.")
+  end)
+
+  rec.classDD = CreateDropdown(rec, 128)
+  rec.classDD:SetPoint("LEFT", rec.roleDD, "RIGHT", GAP, 0)
+  rec.classDD:SetupMenu(function(_, root)
+    root:CreateTitle(CLASS)
+    local anyRadio = root:CreateRadio("Any Class", function() return needDraft.class == "ANY" end, function()
+      needDraft.class = "ANY"
+      rec.classDD:GenerateMenu()
+    end)
+    anyRadio:SetTooltip(function(tooltip)
+      GameTooltip_SetTitle(tooltip, "Any Class")
+      GameTooltip_AddNormalLine(tooltip, "Matches any class for the selected role.")
+    end)
+    root:CreateDivider()
+    for _, cls in ipairs(ns.CLASSES) do
+      local radio = root:CreateRadio(ns.ClassColored(cls, ns.ClassName(cls)), function() return needDraft.class == cls end, function()
+        needDraft.class = cls
+        rec.classDD:GenerateMenu()
+      end)
+      radio:SetTooltip(function(tooltip)
+        GameTooltip_SetTitle(tooltip, ns.ClassName(cls))
+        GameTooltip_AddNormalLine(tooltip, "Matches only this class for the selected role.")
+      end)
+    end
+  end)
+  rec.classDD:SetSelectionText(function()
+    if needDraft.class == "ANY" then return "Any Class" end
+    return ns.ClassColored(needDraft.class, ns.ClassName(needDraft.class))
+  end)
+  HookTooltip(rec.classDD, function(tooltip)
+    GameTooltip_SetTitle(tooltip, CLASS)
+    GameTooltip_AddNormalLine(tooltip, "Picks a specific class or any class.")
+  end)
+
+  rec.addBtn = CreateButton(rec, ADD, 56)
+  rec.addBtn:SetPoint("LEFT", rec.classDD, "RIGHT", GAP, 0)
+  rec.addBtn:SetScript("OnClick", function()
+    ns.ChangeSessionNeed(needDraft.role, needDraft.class, 1)
+  end)
+  HookTooltip(rec.addBtn, function(tooltip)
+    GameTooltip_SetTitle(tooltip, ADD)
+    GameTooltip_AddNormalLine(tooltip, "Adds one needed slot for the selected role and class.")
+  end)
+
+  local needScroll = CreateFrame("ScrollFrame", nil, rec, "ScrollFrameTemplate")
+  needScroll:SetPoint("TOPLEFT", PADDING, -180)
+  needScroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), PADDING)
+  needScroll.ScrollBar:SetHideIfUnscrollable(true)
+  needScroll.content = CreateFrame("Frame", nil, needScroll)
+  needScroll.content:SetSize(LFG_LEFT_W - 2 * PADDING - GUTTER, 1)
+  needScroll:SetScrollChild(needScroll.content)
+  rec.scroll = needScroll
+
+  rec.empty = CreateText(rec, GameFontDisable)
+  rec.empty:SetPoint("TOPLEFT", needScroll, "TOPLEFT", 0, -24)
+  rec.empty:SetPoint("TOPRIGHT", needScroll, "TOPRIGHT", 0, -24)
+  rec.empty:SetJustifyH("CENTER")
+  rec.empty:SetSpacing(4)
+  rec.empty:SetText("No specific roles listed yet. Marking LFM accepts any role.")
+
+  -- Right column (536 px): Players Looking list
+  local rightCol = CreateFrame("Frame", nil, pane)
+  rightCol:SetPoint("TOPLEFT", LFG_RIGHT_X, 0)
+  rightCol:SetSize(LFG_RIGHT_W, INSET_H)
+
+  pane.listTitle = CreateText(rightCol, GameFontNormal)
+  pane.listTitle:SetPoint("TOPLEFT", PADDING, -PADDING)
+  pane.listTitle:SetText("Players Looking")
+
+  local filterDD = CreateFrame("DropdownButton", nil, rightCol, "WowStyle1FilterDropdownTemplate")
+  filterDD.resizeToText = false
+  filterDD:SetWidth(96)
+  filterDD:SetPoint("TOPRIGHT", -PADDING, -12)
+  filterDD:SetDefaultCallback(function()
+    lfgFilter.role = "ALL"
+    lfgFilter.matchesOnly = false
+    ns.Refresh()
+  end)
+  filterDD:SetIsDefaultCallback(function()
+    return lfgFilter.role == "ALL" and not lfgFilter.matchesOnly
+  end)
+  filterDD:SetupMenu(function(_, root)
+    root:CreateTitle(ROLE)
+    local allBtn = root:CreateRadio(ALL, function() return lfgFilter.role == "ALL" end, function()
+      lfgFilter.role = "ALL"
+      ns.Refresh()
+    end)
+    allBtn:SetTooltip(function(tooltip)
+      GameTooltip_SetTitle(tooltip, ALL)
+      GameTooltip_AddNormalLine(tooltip, "Shows players of every role.")
+    end)
+    for _, roleKey in ipairs(ns.ROLES) do
+      local label = ns.RoleIconMarkup(roleKey, 16) .. " " .. ns.ROLE_NAMES[roleKey]
+      local rBtn = root:CreateRadio(label, function() return lfgFilter.role == roleKey end, function()
+        lfgFilter.role = roleKey
+        ns.Refresh()
+      end)
+      rBtn:SetTooltip(function(tooltip)
+        GameTooltip_SetTitle(tooltip, ns.ROLE_NAMES[roleKey])
+        GameTooltip_AddNormalLine(tooltip, "Shows only players signed up for this role.")
+      end)
+    end
+    root:CreateDivider()
+    local matchBtn = root:CreateCheckbox("Matches Session Needs", function() return lfgFilter.matchesOnly end, function()
+      lfgFilter.matchesOnly = not lfgFilter.matchesOnly
+      ns.Refresh()
+    end)
+    matchBtn:SetEnabled(ns.session ~= nil)
+    matchBtn:SetTooltip(function(tooltip)
+      GameTooltip_SetTitle(tooltip, "Matches Session Needs")
+      if ns.session then
+        GameTooltip_AddNormalLine(tooltip, "Shows only players whose class, role and battlegrounds fit your active session.")
+      else
+        GameTooltip_AddErrorLine(tooltip, "Join or create a session to filter by session needs.")
+      end
+    end)
+  end)
+  HookTooltip(filterDD, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Filter")
+    GameTooltip_AddNormalLine(tooltip, "Filters the Players Looking list by role or session needs.")
+  end)
+  if filterDD.ResetButton then
+    HookTooltip(filterDD.ResetButton, function(tooltip)
+      GameTooltip_SetTitle(tooltip, CLEAR_ALL)
+      GameTooltip_AddNormalLine(tooltip, "Resets the LFG role and match filters.")
+    end)
+  end
+  pane.filterDD = filterDD
+
+  local rightDiv = CreateHorizontalDivider(rightCol)
+  rightDiv:SetPoint("TOPLEFT", PADDING, -40)
+  rightDiv:SetPoint("TOPRIGHT", -PADDING, -40)
+
+  local lfgScroll = CreateFrame("ScrollFrame", nil, rightCol, "ScrollFrameTemplate")
+  lfgScroll:SetPoint("TOPLEFT", PADDING, -48)
+  lfgScroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), PADDING)
+  lfgScroll.ScrollBar:SetHideIfUnscrollable(true)
+  lfgScroll.content = CreateFrame("Frame", nil, lfgScroll)
+  lfgScroll.content:SetSize(LFG_RIGHT_W - 2 * PADDING - GUTTER, 1)
+  lfgScroll:SetScrollChild(lfgScroll.content)
+  pane.scroll = lfgScroll
+
+  pane.empty = CreateText(rightCol, GameFontDisable)
+  pane.empty:SetPoint("LEFT", lfgScroll, "LEFT", PADDING, 0)
+  pane.empty:SetPoint("RIGHT", lfgScroll, "RIGHT", -PADDING, 0)
+  pane.empty:SetJustifyH("CENTER")
+  pane.empty:SetSpacing(4)
+  pane.empty:SetText("No players in LFG yet. Sign up solo to list yourself.")
+
+  -- Bottom stone button bar controls for Tab 3
+  lfgBar.clearNeeds = CreateButton(win, "Clear Needs", 128)
+  lfgBar.clearNeeds:SetPoint("LEFT", win, "BOTTOMLEFT", LEFT_EDGE, BAR_MIDDLE)
+  lfgBar.clearNeeds:SetScript("OnClick", ns.ClearSessionNeeds)
+  HookTooltip(lfgBar.clearNeeds, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Clear Needs")
+    GameTooltip_AddNormalLine(tooltip, "Clears all specific role and class entries from your session's LFM list.")
+  end)
+
+  lfgBar.signup = CreateButton(win, "Sign Up", 128)
+  lfgBar.signup:SetPoint("RIGHT", win, "BOTTOMRIGHT", RIGHT_EDGE, BAR_MIDDLE)
+  lfgBar.signup:SetScript("OnClick", function()
+    if ns.IsLfgActive() then
+      ns.StopLfg()
+    else
+      ns.lfgForm.note = strtrim(solo.noteBox:GetText() or "")
+      ns.StartLfg({ role = ns.lfgForm.role or ns.GetMyRole(), bgs = ns.lfgForm.bgs, note = ns.lfgForm.note })
+    end
+  end)
+  HookTooltip(lfgBar.signup, function(tooltip, self)
+    GameTooltip_SetTitle(tooltip, self:GetText())
+    if ns.IsLfgActive() then
+      GameTooltip_AddNormalLine(tooltip, "Removes your solo listing from the LFG tab.")
+    else
+      GameTooltip_AddNormalLine(tooltip, "Lists your role, level, item level and zone in LFG so session leaders can invite you.")
+      if not self:IsEnabled() then GameTooltip_AddErrorLine(tooltip, "Leave your party before signing up solo in LFG.") end
+    end
+  end)
+
+  lfgBar.openSession = CreateButton(win, "Open Session", 128)
+  lfgBar.openSession:SetPoint("RIGHT", win, "BOTTOMRIGHT", RIGHT_EDGE, BAR_MIDDLE)
+  lfgBar.openSession:SetScript("OnClick", function() ns.SelectTab(2) end)
+  HookTooltip(lfgBar.openSession, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Open Session")
+    GameTooltip_AddNormalLine(tooltip, "Returns to the Active Session tab.")
+  end)
+
+  return pane
+end
+
+local function AcquireNeedRow(index)
+  if needRows[index] then return needRows[index] end
+  local row = CreateFrame("Frame", nil, lfgPane.recruit.scroll.content)
+  row:SetHeight(PLAYER_H)
+  row.line = CreateHoverLine(row)
+  row:EnableMouse(true)
+  row:SetScript("OnEnter", function(self) self.line:SetAlpha(0.10) end)
+  row:SetScript("OnLeave", function(self) self.line:SetAlpha(0) end)
+
+  row.removeBtn = CreateFrame("Button", nil, row, "UIPanelCloseButtonNoScripts")
+  row.removeBtn:SetSize(PLAYER_H, PLAYER_H)
+  row.removeBtn:SetPoint("RIGHT", 0, 0)
+  HookTooltip(row.removeBtn, function(tooltip)
+    GameTooltip_SetTitle(tooltip, REMOVE)
+    GameTooltip_AddNormalLine(tooltip, "Removes this role entry from your session needs.")
+  end)
+
+  row.plusBtn = CreateButton(row, "+", 24, PLAYER_H)
+  row.plusBtn:SetPoint("RIGHT", row.removeBtn, "LEFT", -4, 0)
+  HookTooltip(row.plusBtn, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Increase Count")
+    GameTooltip_AddNormalLine(tooltip, "Adds one more needed slot for this role.")
+  end)
+
+  row.minusBtn = CreateButton(row, "-", 24, PLAYER_H)
+  row.minusBtn:SetPoint("RIGHT", row.plusBtn, "LEFT", -4, 0)
+  HookTooltip(row.minusBtn, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "Decrease Count")
+    GameTooltip_AddNormalLine(tooltip, "Removes one needed slot for this role.")
+  end)
+
+  row.label = CreateText(row, GameFontHighlight)
+  row.label:SetPoint("LEFT", 4, 0)
+  row.label:SetPoint("RIGHT", row.minusBtn, "LEFT", -GAP, 0)
+  row.label:SetWordWrap(false)
+
+  needRows[index] = row
+  return row
+end
+
+local function AcquireLfgRow(index)
+  if lfgRows[index] then return lfgRows[index] end
+  local row = CreateFrame("Button", nil, lfgPane.scroll.content)
+  row:SetHeight(SESSION_ROW_H)
+  row.line = CreateHoverLine(row)
+
+  row.roleIcon = row:CreateTexture(nil, "ARTWORK")
+  row.roleIcon:SetSize(16, 16)
+  row.roleIcon:SetPoint("TOPLEFT", 8, -8)
+
+  row.actionBtn = CreateButton(row, INVITE, 72)
+  row.actionBtn:SetPoint("RIGHT", -8, 0)
+  HookTooltip(row.actionBtn, function(tooltip, self)
+    local isInv = self:GetText() == INVITE
+    GameTooltip_SetTitle(tooltip, self:GetText())
+    GameTooltip_AddNormalLine(tooltip, isInv
+      and "Invites this player into your party or session."
+      or "Suggests this player to your session's party leaders.")
+  end)
+
+  row.whisperBtn = CreateWhisperButton(row, 72)
+  row.whisperBtn:SetPoint("RIGHT", row.actionBtn, "LEFT", -GAP, 0)
+
+  row.top = CreateText(row, GameFontHighlight)
+  row.top:SetPoint("TOPLEFT", row.roleIcon, "TOPRIGHT", 4, 0)
+  row.top:SetPoint("TOPRIGHT", row, "TOPRIGHT", -168, -8)
+  row.top:SetWordWrap(false)
+
+  row.bottom = CreateText(row, GameFontDisable)
+  row.bottom:SetPoint("TOPLEFT", 8, -28)
+  row.bottom:SetPoint("TOPRIGHT", row, "TOPRIGHT", -168, -28)
+  row.bottom:SetWordWrap(false)
+
+  row:SetScript("OnClick", function(self)
+    if self.entry then ShowCheckPvP(self.entry.name) end
+  end)
+  row:SetScript("OnEnter", function(self)
+    self.line:SetAlpha(0.10)
+    local e = self.entry
+    if not e then return end
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip_SetTitle(GameTooltip, ns.Display(e.name))
+    local clsSpec = (e.spec and e.spec ~= "" and (e.spec .. " ") or "") .. ns.ClassName(e.class)
+    GameTooltip_AddColoredDoubleLine(GameTooltip, ROLE, ("%s (%s)"):format(ns.ROLE_NAMES[e.role] or e.role, clsSpec), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    if (e.level or 0) > 0 then
+      local stats = ("%s %d"):format(LEVEL, e.level)
+      if (e.ilvl or 0) > 0 then stats = stats .. (", %s %d"):format(ITEM_LEVEL_ABBR, e.ilvl) end
+      if (e.rank or 0) > 0 then stats = stats .. (", Rank %d"):format(e.rank) end
+      GameTooltip_AddNormalLine(GameTooltip, stats)
+    end
+    if e.zone and e.zone ~= "" then
+      GameTooltip_AddColoredDoubleLine(GameTooltip, ZONE, e.zone, NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    end
+    GameTooltip_AddColoredDoubleLine(GameTooltip, BATTLEGROUND, ns.FormatBgSet(e.bgs), NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    if e.note and e.note ~= "" then
+      GameTooltip_AddColoredDoubleLine(GameTooltip, LABEL_NOTE, e.note, NORMAL_FONT_COLOR, HIGHLIGHT_FONT_COLOR)
+    end
+    if e.matchesSession then
+      GameTooltip_AddColoredLine(GameTooltip, "Matches your active session needs.", GREEN_FONT_COLOR)
+    end
+    GameTooltip_AddInstructionLine(GameTooltip, "Click to copy Check PvP link.")
+    GameTooltip:Show()
+  end)
+  row:SetScript("OnLeave", function(self)
+    self.line:SetAlpha(0)
+    GameTooltip_Hide()
+  end)
+
+  lfgRows[index] = row
+  return row
+end
+
+local function RefreshLfgPane()
+  local S = ns.session
+  local hasSession = S ~= nil
+  local isHost = hasSession and ns.IsSessionHost()
+  lfgPane.solo:SetShown(not hasSession)
+  lfgPane.recruit:SetShown(hasSession)
+
+  if not hasSession then
+    local solo = lfgPane.solo
+    local role = ns.lfgForm.role or ns.GetMyRole()
+    ns.lfgForm.role = role
+    for key, radio in pairs(solo.roleRadios) do
+      radio:SetChecked(role == key)
+    end
+    for _, cb in ipairs(solo.bgChecks) do
+      cb:SetChecked(ns.lfgForm.bgs[cb.bgName] == true)
+    end
+    if not solo.noteBox:HasFocus() then
+      solo.noteBox:SetText(ns.lfgForm.note or "")
+    end
+
+    local spec = ns.ShortSpec(ns.GetMySpec())
+    local specTag = spec ~= "" and (", " .. spec) or ""
+    local ilvl = ns.GetMyItemLevel()
+    local lvl = UnitLevel("player") or 60
+    local rank = ns.GetMyPvPRank()
+    local zone = ns.GetMyZone()
+    solo.previewTop:SetText(("%s %s%s, %s %d%s"):format(
+      ns.RoleIconMarkup(role, 16), ns.ClassColored(ns.class, ns.Display(ns.me)), specTag,
+      LEVEL, lvl, ilvl > 0 and (", %s %d"):format(ITEM_LEVEL_ABBR, ilvl) or ""))
+    local subParts = {}
+    if zone ~= "" then subParts[#subParts + 1] = ZONE .. ": " .. zone end
+    if rank > 0 then subParts[#subParts + 1] = ("Rank %d"):format(rank) end
+    subParts[#subParts + 1] = ns.FormatBgSet(ns.lfgForm.bgs)
+    solo.previewSub:SetText(table.concat(subParts, ", "))
+
+    if ns.IsLfgActive() then
+      local mins = math.floor((GetTime() - (ns.lfgSelf.since or GetTime())) / 60)
+      local age = mins > 0 and ("%d min"):format(mins) or "just now"
+      solo.statusText:SetText(GREEN_FONT_COLOR:WrapTextInColorCode(("Signed up in LFG (%s)."):format(age)))
+    elseif ns.group.InGroup() then
+      solo.statusText:SetText(ORANGE_FONT_COLOR:WrapTextInColorCode("Leave your party to sign up solo."))
+    else
+      solo.statusText:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Not signed up yet."))
+    end
+  else
+    local rec = lfgPane.recruit
+    rec.lfmCheck:SetChecked(S.lfm == true)
+    rec.lfmCheck:SetEnabled(isHost)
+    rec.roleDD:SetShown(isHost)
+    rec.classDD:SetShown(isHost)
+    rec.addBtn:SetShown(isHost)
+    rec.scroll:ClearAllPoints()
+    rec.scroll:SetPoint("TOPLEFT", PADDING, isHost and -180 or -144)
+    rec.scroll:SetPoint("BOTTOMRIGHT", -(PADDING + GUTTER), PADDING)
+    if isHost then
+      rec.roleDD:GenerateMenu()
+      rec.classDD:GenerateMenu()
+    end
+
+    local needs = S.needs or {}
+    rec.empty:SetShown(#needs == 0)
+    local ny = -4
+    for idx, e in ipairs(needs) do
+      local r = AcquireNeedRow(idx)
+      r:ClearAllPoints()
+      r:SetPoint("TOPLEFT", 0, ny)
+      r:SetPoint("TOPRIGHT", 0, ny)
+      r.label:SetText(ns.FormatNeedEntry(e, true, true))
+      r.minusBtn:SetShown(isHost)
+      r.plusBtn:SetShown(isHost)
+      r.removeBtn:SetShown(isHost)
+      r.label:ClearAllPoints()
+      r.label:SetPoint("LEFT", 4, 0)
+      if isHost then
+        r.label:SetPoint("RIGHT", r.minusBtn, "LEFT", -GAP, 0)
+        r.minusBtn:SetScript("OnClick", function() ns.ChangeSessionNeed(e.role, e.class, -1) end)
+        r.plusBtn:SetScript("OnClick", function() ns.ChangeSessionNeed(e.role, e.class, 1) end)
+        r.removeBtn:SetScript("OnClick", function() ns.ChangeSessionNeed(e.role, e.class, -(e.count or 1)) end)
+      else
+        r.label:SetPoint("RIGHT", -4, 0)
+      end
+      r:Show()
+      ny = ny - PLAYER_H - ROW_SPACING
+    end
+    for i = #needs + 1, #needRows do needRows[i]:Hide() end
+    rec.scroll.content:SetHeight(math.max(1, -ny))
+  end
+
+  -- Right column: Players Looking
+  local allPlayers = ns.GetLfgPlayers()
+  local filtered = {}
+  for _, e in ipairs(allPlayers) do
+    local roleOk = (lfgFilter.role == "ALL" or e.role == lfgFilter.role)
+    local matchOk = (not lfgFilter.matchesOnly) or (not hasSession) or e.matchesSession
+    if roleOk and matchOk then
+      filtered[#filtered + 1] = e
+    end
+  end
+
+  lfgPane.listTitle:SetText(#filtered > 0 and ("Players Looking (%d)"):format(#filtered) or "Players Looking")
+  lfgPane.empty:SetShown(#filtered == 0)
+  if #allPlayers > 0 and #filtered == 0 then
+    lfgPane.empty:SetText("No players match the current filter.")
+  else
+    lfgPane.empty:SetText("No players in LFG yet. Sign up solo to list yourself.")
+  end
+
+  local now = GetTime()
+  local canInvite = (hasSession and ns.IsPartyLeaderInSession()) or (not hasSession and ns.group.IsLeader() and not ns.group.InRaid())
+  local canSuggest = hasSession and (S.mySlot ~= nil) and not ns.IsPartyLeaderInSession()
+  local y = -4
+  for idx, e in ipairs(filtered) do
+    local r = AcquireLfgRow(idx)
+    r.entry = e
+    r:ClearAllPoints()
+    r:SetPoint("TOPLEFT", 0, y)
+    r:SetPoint("TOPRIGHT", 0, y)
+
+    r.roleIcon:SetAtlas(ns.RoleIconAtlas(e.role))
+
+    local isMe = (e.name == ns.me)
+    local showAction = (not isMe) and (canInvite or canSuggest)
+    local showWhisper = not isMe
+
+    r.actionBtn:SetShown(showAction)
+    if showAction then
+      r.actionBtn:SetText(canInvite and INVITE or "Suggest")
+      r.actionBtn:SetScript("OnClick", function() ns.InviteFromLfg(e.name) end)
+    end
+
+    r.whisperBtn:SetShown(showWhisper)
+    if showWhisper then
+      r.whisperBtn:SetTarget(e.name)
+      r.whisperBtn:ClearAllPoints()
+      if showAction then
+        r.whisperBtn:SetPoint("RIGHT", r.actionBtn, "LEFT", -GAP, 0)
+      else
+        r.whisperBtn:SetPoint("RIGHT", -8, 0)
+      end
+    end
+
+    local rightOffset = (showAction and showWhisper) and -(8 + 72 + GAP + 72 + GAP)
+      or (showWhisper or showAction) and -(8 + 72 + GAP)
+      or -8
+    r.top:ClearAllPoints()
+    r.top:SetPoint("TOPLEFT", r.roleIcon, "TOPRIGHT", 4, 0)
+    r.top:SetPoint("TOPRIGHT", r, "TOPRIGHT", rightOffset, -8)
+    r.bottom:ClearAllPoints()
+    r.bottom:SetPoint("TOPLEFT", 8, -28)
+    r.bottom:SetPoint("TOPRIGHT", r, "TOPRIGHT", rightOffset, -28)
+
+    local topParts = { ns.ClassColored(e.class, ns.Display(e.name)) }
+    local spec = ns.ShortSpec(e.spec)
+    if spec ~= "" then topParts[#topParts + 1] = spec end
+    if (e.level or 0) > 0 then topParts[#topParts + 1] = ("%s %d"):format(LEVEL, e.level) end
+    if (e.ilvl or 0) > 0 then topParts[#topParts + 1] = ("%s %d"):format(ITEM_LEVEL_ABBR, e.ilvl) end
+    if (e.rank or 0) > 0 then topParts[#topParts + 1] = ("R%d"):format(e.rank) end
+    local matchTag = e.matchesSession and ("  " .. GREEN_FONT_COLOR:WrapTextInColorCode("Matches")) or ""
+    r.top:SetText(table.concat(topParts, ", ") .. matchTag)
+
+    local mins = math.floor((now - (e.since or now)) / 60)
+    local subParts = {}
+    if e.zone and e.zone ~= "" then subParts[#subParts + 1] = e.zone end
+    subParts[#subParts + 1] = ns.FormatBgSet(e.bgs)
+    subParts[#subParts + 1] = mins > 0 and ("%d min"):format(mins) or "Just now"
+    if e.note and e.note ~= "" then subParts[#subParts + 1] = e.note end
+    r.bottom:SetText(table.concat(subParts, ", "))
+
+    r:Show()
+    y = y - SESSION_ROW_H - ROW_SPACING
+  end
+  for i = #filtered + 1, #lfgRows do lfgRows[i]:Hide() end
+  lfgPane.scroll.content:SetHeight(math.max(1, -y))
+end
+
 -- Tab Switching & Bottom Bar Layout ------------------------------------------------------------------------------
 
 local function UpdateBottomBar()
@@ -1978,7 +2791,9 @@ local function UpdateBottomBar()
   local onSessions = member and activeTab == 1
   local S = ns.session
   local onActive = member and activeTab == 2 and S ~= nil
+  local onLfg = member and activeTab == 3
   local isLeader = onActive and ns.IsPartyLeaderInSession()
+  local isHostOnLfg = onLfg and S ~= nil and ns.IsSessionHost()
   local inWaitlist = false
   if onActive and not S.mySlot then
     for _, w in ipairs(S.waitlist or {}) do
@@ -1994,6 +2809,16 @@ local function UpdateBottomBar()
   sessionBar.ready:SetShown(isLeader)
   sessionBar.queue:SetShown(isLeader)
   sessionBar.bench:SetShown(showJoinBench)
+
+  lfgBar.signup:SetShown(onLfg and S == nil)
+  lfgBar.openSession:SetShown(onLfg and S ~= nil)
+  lfgBar.clearNeeds:SetShown(isHostOnLfg and #(S.needs or {}) > 0)
+  if onLfg and S == nil then
+    local active = ns.IsLfgActive()
+    lfgBar.signup:SetText(active and "Stop Looking" or "Sign Up")
+    lfgBar.signup:SetEnabled(active or not ns.group.InGroup())
+  end
+
   joinPane.ask:SetShown(ns.member == false)
   joinPane.ask:SetEnabled(ns.CanAskAgain())
 
@@ -2007,23 +2832,26 @@ end
 
 function ns.SelectTab(id)
   activeTab = id
-  if not (window and sessionsPane and activePane) then return end
+  if not (window and sessionsPane and activePane and lfgPane) then return end
   PanelTemplates_SetTab(window, id)
   sessionsPane:SetShown(id == 1)
   activePane:SetShown(id == 2)
+  lfgPane:SetShown(id == 3)
   ns.UpdateWindow()
 end
 
 function ns.UpdateWindow()
-  if not (window and sessionsPane and activePane) then return end
+  if not (window and sessionsPane and activePane and lfgPane) then return end
   window:SetTitle(ns.title)
 
   -- Community gate: anyone outside the community sees only the join view.
   local member = ns.member == true
   tab1:SetShown(member)
   tab2:SetShown(member)
+  tab3:SetShown(member)
   sessionsPane:SetShown(member and activeTab == 1)
   activePane:SetShown(member and activeTab == 2)
+  lfgPane:SetShown(member and activeTab == 3)
   joinPane:SetShown(not member)
   if not member then
     atticStatus:SetText("")
@@ -2035,20 +2863,23 @@ function ns.UpdateWindow()
     return
   end
 
-  -- Attic right-side live visibility and channel status
+  -- Attic right-side live visibility, LFM and channel status
   local S = ns.session
   if S then
     local visTag = S.private
       and NORMAL_FONT_COLOR:WrapTextInColorCode("Private")
       or GREEN_FONT_COLOR:WrapTextInColorCode("Public")
+    local lfmTag = S.lfm and ("  " .. GREEN_FONT_COLOR:WrapTextInColorCode("LFM")) or ""
     local num = ns.GetSessionChannelNumber()
     if num > 0 then
-      atticStatus:SetText(visTag .. "   " .. GREEN_FONT_COLOR:WrapTextInColorCode(("Session Chat: /%d %s"):format(num, S.channel)))
+      atticStatus:SetText(visTag .. lfmTag .. "   " .. GREEN_FONT_COLOR:WrapTextInColorCode(("Session Chat: /%d %s"):format(num, S.channel)))
     elseif ns.sessionChannelFull then
-      atticStatus:SetText(visTag .. "   " .. RED_FONT_COLOR:WrapTextInColorCode("Session chat blocked (10 of 10 channels full)."))
+      atticStatus:SetText(visTag .. lfmTag .. "   " .. RED_FONT_COLOR:WrapTextInColorCode("Session chat blocked (10 of 10 channels full)."))
     else
-      atticStatus:SetText(visTag .. "   " .. NORMAL_FONT_COLOR:WrapTextInColorCode(("Session Chat: /join %s"):format(S.channel or "")))
+      atticStatus:SetText(visTag .. lfmTag .. "   " .. NORMAL_FONT_COLOR:WrapTextInColorCode(("Session Chat: /join %s"):format(S.channel or "")))
     end
+  elseif ns.IsLfgActive() then
+    atticStatus:SetText(GREEN_FONT_COLOR:WrapTextInColorCode(("Signed up in LFG as %s."):format(ns.ROLE_NAMES[ns.lfgSelf.role] or ns.lfgSelf.role)))
   elseif ns.lobbyReady then
     atticStatus:SetText(GRAY_FONT_COLOR:WrapTextInColorCode("Connected to CPQ session directory."))
   else
@@ -2057,8 +2888,10 @@ function ns.UpdateWindow()
 
   if activeTab == 1 then
     RefreshSessionsPane()
-  else
+  elseif activeTab == 2 then
     RefreshActivePane()
+  else
+    RefreshLfgPane()
   end
   UpdateBottomBar()
 end
@@ -2154,19 +2987,34 @@ local function BuildWindow()
     GameTooltip_AddNormalLine(tooltip, "Manage synced parties, invite from the waiting list and start the synchronized queue.")
   end)
 
-  PanelTemplates_SetNumTabs(frame, 2)
+  tab3 = CreateFrame("Button", "CleanPvPQueueFrameTab3", frame, "PanelTopTabButtonTemplate")
+  tab3:SetID(3)
+  tab3:SetText("LFG")
+  tab3:SetPoint("LEFT", tab2, "RIGHT", 3, 0)
+  tab3:SetScript("OnClick", function()
+    PlaySound(SOUNDKIT.IG_CHARACTER_INFO_TAB)
+    ns.SelectTab(3)
+  end)
+  HookTooltip(tab3, function(tooltip)
+    GameTooltip_SetTitle(tooltip, "LFG")
+    GameTooltip_AddNormalLine(tooltip, "Sign up solo for premades, set what roles your session needs and invite looking players.")
+  end)
+
+  PanelTemplates_SetNumTabs(frame, 3)
   PanelTemplates_TabResize(tab1, 0)
   PanelTemplates_TabResize(tab2, 0)
+  PanelTemplates_TabResize(tab3, 0)
 
   atticStatus = CreateText(frame, GameFontHighlight)
   atticStatus:SetHeight(16)
-  atticStatus:SetPoint("TOPLEFT", frame, "TOPLEFT", 280, -36)
+  atticStatus:SetPoint("TOPLEFT", frame, "TOPLEFT", 352, -36)
   atticStatus:SetPoint("TOPRIGHT", frame, "TOPRIGHT", RIGHT_EDGE, -36)
   atticStatus:SetJustifyH("RIGHT")
   atticStatus:SetWordWrap(false)
 
   sessionsPane = BuildSessionsPane(frame, frame.Inset)
   activePane = BuildActivePane(frame, frame.Inset)
+  lfgPane = BuildLfgPane(frame, frame.Inset)
   joinPane = BuildJoinPane(frame, frame.Inset)
   window, ns.window = frame, frame
 
@@ -2174,6 +3022,7 @@ local function BuildWindow()
   PanelTemplates_SetTab(frame, activeTab)
   sessionsPane:SetShown(activeTab == 1)
   activePane:SetShown(activeTab == 2)
+  lfgPane:SetShown(activeTab == 3)
 
   frame:SetScript("OnShow", ns.UpdateWindow)
 end
