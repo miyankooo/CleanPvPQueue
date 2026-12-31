@@ -153,7 +153,6 @@ local function InstallInterceptors()
     "ReportOwnParty", "SetSessionBG", "SetSessionSetup",
   }
   for _, k in ipairs(keys) do saved[k] = ns[k] end
-  saved.member = ns.member
 
   ns.WhisperUrgent = function(target, ...) HandleIntercepted(target, ...) end
   ns.Whisper = function(target, ...) HandleIntercepted(target, ...) end
@@ -210,9 +209,8 @@ end
 
 local function RestoreInterceptors()
   for k, v in pairs(saved) do
-    if k ~= "member" then ns[k] = v end
+    ns[k] = v
   end
-  if saved.member ~= nil then ns.member = saved.member end
   wipe(saved)
 end
 
@@ -297,7 +295,6 @@ local function StartTest(maxParties)
   ns.testMode = true
   popOutcome = "yes"
   InstallInterceptors()
-  ns.member = true
 
   local _, openBg = ns.GetLocalBattlemaster()
   local bg = (openBg and openBg ~= "") and openBg or ns.Battlegrounds()[1]
@@ -363,7 +360,13 @@ function ns.HandleTestCommand(arg)
   arg = strtrim((arg or ""):lower())
   if arg == "off" or arg == "stop" then
     StopTest()
-  elseif arg == "3" or arg == "3x5" then
+    return
+  end
+  if not active and ns.member ~= true then
+    UIErrorsFrame:AddExternalErrorMessage(("Join the %s community to use test mode."):format(ns.COMMUNITY))
+    return
+  end
+  if arg == "3" or arg == "3x5" then
     StartTest(3)
   elseif arg == "" or arg == "on" or arg == "2" or arg == "2x5" then
     StartTest(2)

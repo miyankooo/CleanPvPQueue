@@ -864,18 +864,32 @@ end)
 -- Reads membership once the clubs load, and again when the player joins a community, so joining from the invite
 -- starts the addon without a /reload. Nothing joins a channel or restores a session before the player is a member.
 local function StartCommunity()
-  if not ns.member then
-    local found = FindCommunity()
-    if found == nil then return end
-    ns.member, clubId = found ~= false, found or nil
-    if ns.member then
-      ns.db.asked = nil
-      if CanInvite() then C_Club.RequestTickets(clubId) end
-    elseif not warned then
-      warned = true
-      ns.Print(("You are not in the %s community yet. Type /cpq and press Ask to Join, or find us on Discord: %s.")
-        :format(ns.COMMUNITY, ns.DISCORD))
+  local found = FindCommunity()
+  if found == nil then return end
+  if found == false then
+    if ns.member and not ns.testMode then
+      ns.member, clubId, featuresStarted = false, nil, false
+      if ns.StopLfg and ns.lfgSelf then ns.StopLfg(true) end
+      if ns.LeaveSession and ns.session then ns.LeaveSession(true) end
+      if ns.directory then wipe(ns.directory) end
+      if ns.lfg then wipe(ns.lfg) end
+      LeaveNamedChannel(LOBBY_CHANNEL)
+      ns.lobbyReady = false
+      ns.Print(("You are no longer in the %s community. Access has been disabled."):format(ns.COMMUNITY))
+      ns.Refresh()
+    elseif ns.member == nil then
+      ns.member, clubId = false, nil
+      if not warned then
+        warned = true
+        ns.Print(("You are not in the %s community yet. Type /cpq and press Ask to Join, or find us on Discord: %s.")
+          :format(ns.COMMUNITY, ns.DISCORD))
+      end
+      ns.Refresh()
     end
+  elseif not ns.member then
+    ns.member, clubId = true, found
+    ns.db.asked = nil
+    if CanInvite() then C_Club.RequestTickets(clubId) end
     ns.Refresh()
   end
   if not channelsDue then return end
@@ -934,7 +948,7 @@ events:SetScript("OnEvent", function(self, event, ...)
       if ns.sessionChannel and ChannelNumber(ns.sessionChannel) > 0 then EnsureChannelAtEnd(ns.sessionChannel) end
       if chanName and chanName:sub(1, #LOBBY_CHANNEL):lower() == LOBBY_CHANNEL:lower() then ns.Refresh() end
     end
-  elseif event == "INITIAL_CLUBS_LOADED" or event == "CLUB_ADDED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
+  elseif event == "INITIAL_CLUBS_LOADED" or event == "CLUB_ADDED" or event == "CLUB_REMOVED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
     FlushPendingChannelLeaves()
     StartCommunity()
   elseif event == "INSPECT_READY" then
@@ -965,6 +979,7 @@ EventUtil.ContinueOnPlayerLogin(function()
   events:RegisterEvent("PLAYER_EQUIPMENT_CHANGED")
   events:RegisterEvent("INITIAL_CLUBS_LOADED")
   events:RegisterEvent("CLUB_ADDED")
+  events:RegisterEvent("CLUB_REMOVED")
   events:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
   ns.SetupLauncher()
   StartCommunity()
@@ -988,6 +1003,10 @@ SLASH_CLEANPVPQUEUE1, SLASH_CLEANPVPQUEUE2 = "/cleanpvp", "/cpq"
 SlashCmdList.CLEANPVPQUEUE = function(msg)
   local cmd, rest = strtrim(msg or ""):match("^(%S+)%s*(.*)$")
   if cmd and cmd:lower() == "test" and ns.HandleTestCommand then
+    if ns.member ~= true and not ns.testMode then
+      UIErrorsFrame:AddExternalErrorMessage(("Join the %s community to use test mode."):format(ns.COMMUNITY))
+      return
+    end
     ns.HandleTestCommand(rest)
     return
   end
