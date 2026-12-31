@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/miyankooo/CleanPvPQueue/compare/v1.2.0...v1.2.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* gate test mode and revoke access on community removal ([8495bd2](https://github.com/miyankooo/CleanPvPQueue/commit/8495bd24fcee0e1264cc1916c76db6ffa6b1d212))
+
 ## [1.2.0](https://github.com/miyankooo/CleanPvPQueue/compare/v1.1.0...v1.2.0) (2026-12-23)
 
 
