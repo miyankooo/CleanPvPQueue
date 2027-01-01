@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/miyankooo/CleanPvPQueue/compare/v1.2.1...v1.3.0) (2027-01-01)
+
+
+### Features
+
+* one join button that fits you, a line that names the next step, golden tips and Apply to the community, and full parties and reloads keep their session ([3a0e1a0](https://github.com/miyankooo/CleanPvPQueue/commit/3a0e1a04348fa390d8bbaf942b4dba6f3042f828))
+
 ## [1.2.1](https://github.com/miyankooo/CleanPvPQueue/compare/v1.2.0...v1.2.1) (2026-12-31)
 
 
