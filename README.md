@@ -22,17 +22,18 @@ Build 2x5 or 3x5 battleground premades, find players with LFG and LFM and queue 
 - Applicants and first-come bench list with one-click invite, party overflow forwarding and member invite suggestions
 - Calibrated countdown queueing across party leaders with battlemaster matching, Deserter and offline checks, leader ping advice and pop vote consensus
 - Automatic session and session channel cleanup when leaving a party or session
+- Golden tips that explain each tab the first time you open it, with Show Tips to replay them
 - Right-click unit menu shortcut to invite or suggest players directly into your session
 
 ## Quick start
 
 1. Open the window with `/cpq` or the minimap button
-2. Browse public groups in the Sessions tab, click New Session to host your own or enter a Session ID to join
-3. In the Active Session tab, invite teammates, manage applicants and the bench and open the same battlemaster with your partner leaders before clicking Start Queue
-4. In the LFG tab, sign up solo with your role and battlegrounds, or set what roles and classes your active session needs and invite matching players
+2. In the Sessions tab, pick a session to join, paste a session ID or click New Session
+3. In the LFG tab, sign up solo, or list the roles your session needs and invite players
+4. In the Active Session tab, follow the line at the top. It names the next step, from sharing the ID to opening the battlemaster and pressing Start Queue
 
 ## Good to know
 
-- Access is limited to members of the Clean PvP community. Players outside the community can click Ask to Join inside `/cpq` to request an invite from online officers.
+- Access is limited to members of the Clean PvP community. Players outside it can click Apply inside `/cpq` when the community is listed in the Community Finder, or Ask to Join to request an invite from online officers.
 - All party leaders in a session must be at the same battleground's battlemaster to start a synced queue, and can freely move to a different battleground between games.
 - Use `/cpq test` to preview a 2x5 session, `/cpq test solo` to preview solo LFG signup and `/cpq test off` to exit test mode without sending real messages.

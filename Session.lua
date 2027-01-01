@@ -13,7 +13,6 @@ local _, ns = ...
 --   SDET id slot leader rosterBlob                  -> host replies with party roster preview for browser
 --   LG  class lvl spec role ilvl rank zone bgs note -> solo player signed up in LFG
 --   LGX                                             -> solo player left LFG
---   AP  id mode class lvl spec role ilvl rank note  -> solo player applies or joins waitlist (lobby or whisper)
 --   AW  id                                          -> applicant withdraws from waitlist
 --   WHB id                                          -> waitlist heartbeat from waiting player (3-min prune)
 --   Y   class lvl                                   -> non-member asks officers for a community invite (Core.lua)
@@ -35,6 +34,8 @@ local _, ns = ...
 
 local PARTY_SIZE = 5
 local DESERTER_SPELL_ID = 26013 -- wago.tools SpellName build 71139
+local REPORT_DELAY = 0.5 -- groups a burst of aura, flag and roster events into one party report
+local OWN_ID_WAIT, HOST_WAIT = 3.2, 10 -- seconds until an unanswered typed ID starts a session, or a join gives up
 local ADVERTISE_INTERVAL = 45
 local SESSION_EXPIRE = 160
 local LFG_EXPIRE = 180
@@ -53,6 +54,7 @@ local memberPings = {} -- Canonical name -> { ms, at }
 local matchNoticedAt = {} -- key -> GetTime() for quiet LFM/LFG match notices
 
 ns.PARTY_SIZE = PARTY_SIZE
+ns.TAB_FIND, ns.TAB_PLAYERS, ns.TAB_SESSION = 1, 2, 3
 ns.directory = {} -- sessionId -> { id, host, hostClass, bg, maxParties, partyCount, playerCount, tanks, healers, dps, waitCount, note, version, lfm, needs, expires }
 ns.session = nil  -- active session table
 ns.form = { bg = nil, maxParties = 3, private = false, lfm = true, note = "" }
@@ -66,13 +68,9 @@ local CLASSIC_BATTLEGROUNDS = { "Warsong Gulch", "Arathi Basin", "Darkspear Isla
 
 function ns.Battlegrounds()
   local names = {}
-  if GetNumBattlegroundTypes and C_PvP and C_PvP.GetBattlegroundInfo then
-    for index = 1, GetNumBattlegroundTypes() do
-      local info = C_PvP.GetBattlegroundInfo(index)
-      if info and info.name and not info.isRandom then
-        names[#names + 1] = info.name
-      end
-    end
+  for index = 1, GetNumBattlegroundTypes() do
+    local info = C_PvP.GetBattlegroundInfo(index)
+    if info and info.name and not info.isRandom then names[#names + 1] = info.name end
   end
   return #names > 0 and names or CLASSIC_BATTLEGROUNDS
 end
@@ -80,23 +78,9 @@ end
 -- Live WoW group abstraction (swapped by Test.lua during solo test mode) -----------------------------------------
 
 local function UnitDeserterExpiry(unit)
-  if unit == "player" and C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID then
-    local aura = C_UnitAuras.GetPlayerAuraBySpellID(DESERTER_SPELL_ID)
-    local exp = aura and ns.SafeNumber(aura.expirationTime)
-    return (exp and exp > GetTime()) and exp or 0
-  end
-  if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
-    for i = 1, 40 do
-      local aura = C_UnitAuras.GetAuraDataByIndex(unit, i, "HARMFUL")
-      if not aura then break end
-      local sid = ns.SafeNumber(aura.spellId)
-      if sid == DESERTER_SPELL_ID then
-        local exp = ns.SafeNumber(aura.expirationTime)
-        return (exp and exp > GetTime()) and exp or (GetTime() + 60)
-      end
-    end
-  end
-  return 0
+  local aura = C_UnitAuras.GetUnitAuraBySpellID(unit, DESERTER_SPELL_ID)
+  local expiry = aura and ns.SafeNumber(aura.expirationTime) or 0
+  return expiry > GetTime() and expiry or 0
 end
 
 local function ReadUnitMember(unit)
@@ -244,7 +228,7 @@ local function DecodeRoster(blob)
         class = class ~= "" and class or nil,
         level = tonumber(lvl) or 0,
         spec = spec or "",
-        role = (role == "TANK" or role == "HEALER" or role == "DAMAGER" or role == "FC") and role or "DAMAGER",
+        role = ns.ValidRole(role) or "DAMAGER",
         ilvl = tonumber(ilvl) or 0,
         rank = tonumber(rank) or 0,
         pingMs = tonumber(pms) or 0,
@@ -292,10 +276,10 @@ local function DecodeWaitlist(blob)
         class = class ~= "" and class or nil,
         level = tonumber(lvl) or 0,
         spec = spec or "",
-        role = (role == "TANK" or role == "HEALER" or role == "DAMAGER" or role == "FC") and role or "DAMAGER",
+        role = ns.ValidRole(role) or "DAMAGER",
         ilvl = tonumber(ilvl) or 0,
         rank = tonumber(rank) or 0,
-        mode = (mode == "bench" or mode == "waitlist") and "bench" or "apply",
+        mode = mode == "bench" and "bench" or "apply",
         since = now - (tonumber(waited) or 0),
         lastSeen = now,
         note = note or "",
@@ -477,7 +461,7 @@ local function StopSessionTimers()
 end
 
 local function SaveSessionState()
-  if not ns.db or ns.testMode then return end
+  if ns.testMode then return end
   local S = ns.session
   if not S then
     ns.db.savedSession = nil
@@ -493,6 +477,7 @@ local function SaveSessionState()
     note = S.note,
     host = S.host,
     mySlot = S.mySlot,
+    leads = ns.IsPartyLeaderInSession(),
     savedAt = GetServerTime(),
   }
 end
@@ -559,19 +544,6 @@ function ns.IsPartyLeaderInSession()
   return S ~= nil and S.mySlot ~= nil and S.parties[S.mySlot] ~= nil and S.parties[S.mySlot].leader == ns.me
 end
 
-function ns.PartnerLeaders()
-  local S = ns.session
-  local list = {}
-  if not S then return list end
-  for k = 1, S.maxParties do
-    local p = S.parties[k]
-    if p and p.leader and p.leader ~= ns.me then
-      list[#list + 1] = { slot = k, leader = p.leader, party = p }
-    end
-  end
-  return list
-end
-
 function ns.AllSessionLeaders()
   local S = ns.session
   local list = {}
@@ -583,6 +555,18 @@ function ns.AllSessionLeaders()
     end
   end
   return list
+end
+
+function ns.PartnerLeaders()
+  return tFilter(ns.AllSessionLeaders(), function(entry) return entry.leader ~= ns.me end, true)
+end
+
+-- The party slot this player leads, so partner messages only count from the leaders the session knows.
+function ns.FindLeaderSlot(name)
+  for _, entry in ipairs(ns.AllSessionLeaders()) do
+    if entry.leader == name then return entry.slot end
+  end
+  return nil
 end
 
 function ns.FindPlayerSlot(name)
@@ -740,21 +724,16 @@ end
 local function BroadcastSessionHeader(targetWhisper)
   local S = ns.session
   if not S then return end
-  local s1 = S.parties[1] and S.parties[1].leader or ""
-  local s2 = S.parties[2] and S.parties[2].leader or ""
-  local s3 = S.parties[3] and S.parties[3].leader or ""
-  local lfmFlag = S.lfm and "1" or "0"
-  local needsStr = ns.EncodeNeeds(S.needs)
+  local function LeaderOf(slot) return S.parties[slot] and S.parties[slot].leader or "" end
+  local header = { "SS", S.id, S.host, S.bg or "", S.maxParties, S.private and "1" or "0", CleanField(S.note),
+    LeaderOf(1), LeaderOf(2), LeaderOf(3), S.lfm and "1" or "0", ns.EncodeNeeds(S.needs) }
   if targetWhisper then
-    ns.WhisperLatest("SS", targetWhisper, "SS", S.id, S.host, S.bg or "", S.maxParties, S.private and "1" or "0",
-      CleanField(S.note or ""), s1, s2, s3, lfmFlag, needsStr)
-  else
-    ns.SendSession("SS", "SS", S.id, S.host, S.bg or "", S.maxParties, S.private and "1" or "0",
-      CleanField(S.note or ""), s1, s2, s3, lfmFlag, needsStr)
-    for _, partner in ipairs(ns.PartnerLeaders()) do
-      ns.WhisperLatest("SS", partner.leader, "SS", S.id, S.host, S.bg or "", S.maxParties, S.private and "1" or "0",
-        CleanField(S.note or ""), s1, s2, s3, lfmFlag, needsStr)
-    end
+    ns.WhisperLatest("SS", targetWhisper, unpack(header))
+    return
+  end
+  ns.SendSession("SS", unpack(header))
+  for _, partner in ipairs(ns.PartnerLeaders()) do
+    ns.WhisperLatest("SS", partner.leader, unpack(header))
   end
 end
 
@@ -770,6 +749,21 @@ local function BroadcastWaitlist(targetWhisper)
       ns.WhisperLatest("WL", partner.leader, "WL", S.id, blob)
     end
   end
+end
+
+-- Whispers one party's roster, or every party's, to a player who just joined or asked.
+local function WhisperPartyReport(target, slot)
+  local S = ns.session
+  local p = S.parties[slot]
+  if not (p and p.leader) then return end
+  ns.WhisperLatest("PR:" .. slot, target, "PR", S.id, slot, p.leader, p.inRaid and "1" or "0",
+    p.bmNpc or "", p.bmBg or "", p.pingMs or 0, EncodeRoster(p.members or {}, slot == S.mySlot and readyChecks or nil))
+end
+
+local function WelcomePlayer(target)
+  BroadcastSessionHeader(target)
+  for slot = 1, ns.session.maxParties do WhisperPartyReport(target, slot) end
+  BroadcastWaitlist(target)
 end
 
 -- Tells own party members with the addon which session & channel to auto-join.
@@ -797,9 +791,7 @@ function ns.ReportOwnParty(force)
     }
   end
   party.inRaid = ns.group.InRaid()
-  local bmNpc, bmBg = ns.GetLocalBattlemaster and ns.GetLocalBattlemaster() or "", ""
-  party.bmNpc = bmNpc or ""
-  party.bmBg = bmBg or ""
+  party.bmNpc, party.bmBg = ns.GetLocalBattlemaster()
   party.pingMs = ns.WorldLatencyMs()
   party.updatedAt = GetTime()
 
@@ -815,19 +807,36 @@ function ns.ReportOwnParty(force)
     if changed and ns.IsSessionHost() then BroadcastWaitlist() end
   end
 
-  local blob = EncodeRoster(party.members, readyChecks)
-  local sig = table.concat({ party.inRaid and "1" or "0", party.bmNpc, party.bmBg, tostring(party.pingMs), blob }, "|")
+  -- Pings change on every read, so only the heartbeat's forced report carries a new one.
+  local sig = { tostring(party.inRaid), party.bmNpc, party.bmBg }
+  for _, m in ipairs(party.members) do
+    sig[#sig + 1] = strjoin("~", m.name, tostring(m.class), m.level, m.spec, m.role, m.ilvl, m.rank, tostring(m.online),
+      tostring(m.afk), tostring(m.deserterUntil > 0), m.ready or "")
+  end
+  sig = table.concat(sig, "|")
   if not force and party._lastSig == sig then return end
   party._lastSig = sig
 
-  ns.SendSession("PR:" .. slot, "PR", S.id, slot, ns.me, party.inRaid and "1" or "0", party.bmNpc, party.bmBg, party.pingMs, blob)
+  local report = { "PR", S.id, slot, ns.me, party.inRaid and "1" or "0", party.bmNpc, party.bmBg, party.pingMs,
+    EncodeRoster(party.members, readyChecks) }
+  ns.SendSession("PR:" .. slot, unpack(report))
   for _, partner in ipairs(ns.PartnerLeaders()) do
-    ns.WhisperLatest("PR:" .. slot, partner.leader, "PR", S.id, slot, ns.me, party.inRaid and "1" or "0", party.bmNpc, party.bmBg, party.pingMs, blob)
+    ns.WhisperLatest("PR:" .. slot, partner.leader, unpack(report))
   end
   RelaySessionToOwnParty()
   if ns.IsSessionHost() then BroadcastDirectory() end
   SaveSessionState()
   ns.Refresh()
+end
+
+local reportDue = false
+local function ScheduleOwnPartyReport()
+  if reportDue or not ns.IsPartyLeaderInSession() then return end
+  reportDue = true
+  C_Timer.After(REPORT_DELAY, function()
+    reportDue = false
+    ns.ReportOwnParty()
+  end)
 end
 
 -- Share session chat instructions in party chat for teammates without the addon.
@@ -847,7 +856,7 @@ local function StartSessionLoops()
     local now = GetTime()
     if ns.IsPartyLeaderInSession() then
       ns.ReportOwnParty(true)
-      if ns.CalibratePeers then ns.CalibratePeers() end
+      ns.CalibratePeers()
       -- Prune waiting list entries that stopped heartbeating (offline > 3 minutes).
       if ns.IsSessionHost() and ns.session.waitlist and #ns.session.waitlist > 0 then
         local pruned = false
@@ -871,40 +880,23 @@ local function StartSessionLoops()
       -- Player is on the waiting list: send lightweight heartbeat so host knows we are still online.
       ns.WhisperLatest("WHB", ns.session.host, "WHB", ns.session.id)
     end
-    -- Prune expired directory entries.
-    local changed = false
-    for id, entry in pairs(ns.directory) do
-      if not entry.isSelf and entry.expires and entry.expires < now then
-        ns.directory[id] = nil
-        changed = true
-      end
-    end
-    if changed then ns.Refresh() end
   end)
 end
 
 -- Creating, Joining, and Leaving Sessions ------------------------------------------------------------------------
 
 local function NewSessionObject(id, opts)
-  opts = opts or {}
-  local bgs = ns.Battlegrounds()
-  local isPriv = opts.private == true
-  local isLfm
-  if opts.lfm ~= nil then
-    isLfm = opts.lfm == true
-  else
-    isLfm = not isPriv
-  end
+  ns.leftSessionId = nil
   return {
     id = id,
     channel = ns.SessionChannelName(id),
-    host = opts.host or ns.me,
-    bg = opts.bg or ns.form.bg or bgs[1],
+    host = opts.host, -- nil until the host answers a typed ID
+    bg = opts.bg or ns.form.bg or ns.Battlegrounds()[1],
     maxParties = (opts.maxParties == 2) and 2 or 3,
-    private = isPriv,
-    lfm = isLfm,
+    private = opts.private == true,
+    lfm = opts.lfm == true,
     needs = type(opts.needs) == "string" and ns.DecodeNeeds(opts.needs) or CloneNeeds(opts.needs),
-    note = opts.note or ns.form.note or "",
+    note = opts.note or "",
     parties = {},
     waitlist = {},
     mySlot = opts.mySlot,
@@ -915,42 +907,35 @@ local function NewSessionObject(id, opts)
   }
 end
 
-function ns.CreateSession(opts)
-  opts = opts or {}
-  if ns.lfgSelf then ns.StopLfg(true) end
-  if ns.session then ns.LeaveSession(true) end
+-- Shows why this player can't lead a party into a session, or returns false.
+local function RefusePartyLead()
   if ns.group.InRaid() then
     UIErrorsFrame:AddExternalErrorMessage("Convert your raid to a party of 5 first.")
-    return nil
+    return true
   end
   if ns.group.InGroup() and not ns.group.IsLeader() then
-    UIErrorsFrame:AddExternalErrorMessage("Only your party leader can create a session.")
-    return nil
+    UIErrorsFrame:AddExternalErrorMessage("Only your party leader can create a session or join one with the party.")
+    return true
   end
-  local id = opts.id and ns.NormalizeSessionId(opts.id) or ns.GenerateSessionId()
-  local maxP = opts.parties or opts.maxParties or ns.form.maxParties or 3
-  local bg = opts.bg or ns.form.bg or ns.Battlegrounds()[1]
-  local priv
-  if opts.private ~= nil then
-    priv = opts.private == true
-  else
-    priv = ns.form.private == true
-  end
-  local lfm
-  if opts.lfm ~= nil then
-    lfm = opts.lfm == true
-  else
-    lfm = (not priv) and (ns.form.lfm ~= false)
-  end
-  local note = opts.note ~= nil and opts.note or ns.form.note
+  return false
+end
 
-  local S = NewSessionObject(id, {
-    host = ns.me, bg = bg, maxParties = maxP, private = priv, lfm = lfm, needs = opts.needs, note = note, mySlot = 1,
+local function NewOwnParty()
+  return { leader = ns.me, members = {}, bmNpc = "", bmBg = "", pingMs = ns.WorldLatencyMs(), updatedAt = GetTime() }
+end
+
+function ns.CreateSession(opts)
+  if RefusePartyLead() then return nil end
+  ns.StopLfg(true)
+  ns.LeaveSession(true)
+  local S = NewSessionObject(opts.id and ns.NormalizeSessionId(opts.id) or ns.GenerateSessionId(), {
+    host = ns.me, bg = opts.bg, maxParties = opts.maxParties, private = opts.private, lfm = opts.lfm,
+    needs = opts.needs, note = opts.note, mySlot = 1,
   })
-  S.parties[1] = { leader = ns.me, members = {}, bmNpc = "", bmBg = "", pingMs = ns.WorldLatencyMs(), updatedAt = GetTime() }
+  S.parties[1] = NewOwnParty()
   ns.session = S
   wipe(readyChecks)
-  if ns.ResetSyncState then ns.ResetSyncState() end
+  ns.ResetSyncState()
 
   ns.JoinSessionChannel(S.id)
   ns.QueuePartyInspects()
@@ -960,127 +945,96 @@ function ns.CreateSession(opts)
   StartSessionLoops()
   SaveSessionState()
 
-  local num = ns.GetSessionChannelNumber()
-  local chanHint = num > 0 and ("/%d %s"):format(num, S.channel) or ("/join " .. S.channel)
-  ns.Print(("Session %s created (%dx5 %s). Session chat: %s."):format(S.id, S.maxParties, S.bg, chanHint))
+  ns.Print(("Session %s created (%dx5 %s)."):format(S.id, S.maxParties, S.bg))
   if ns.group.InGroup() then ns.ShareChannelToParty() end
-  if ns.SelectTab then ns.SelectTab(2) end
+  ns.SelectTab(ns.TAB_SESSION)
   ns.Refresh()
   return S
 end
 
+-- Asks the host for a party slot, or for a place on the applicants and bench list.
+local function SendJoinRequest(host, wantParty, note, mode)
+  local S = ns.session
+  local request = { "JR", S.id, wantParty and "1" or "0", ns.class, UnitLevel("player"), CleanField(ns.GetMySpec()),
+    ns.GetMyRole(), ns.GetMyItemLevel(), ns.GetMyPvPRank(), CleanField(note),
+    wantParty and EncodeRoster((ns.group.Roster())) or "", mode }
+  ns.SendSession("JR", unpack(request))
+  ns.WhisperUrgent(host, unpack(request))
+end
+
 -- Joins a session by Session ID. If the user leads a party (or is solo with wantParty), claims an open party slot;
 -- otherwise applies or joins the session bench.
-function ns.JoinSessionById(rawId, wantParty, note, mode)
+function ns.JoinSessionById(rawId, wantParty, note, mode, host)
   local id = ns.NormalizeSessionId(rawId)
   if not id then
     UIErrorsFrame:AddExternalErrorMessage("Enter a valid session ID.")
     return
   end
   if ns.session and ns.session.id == id then
-    if ns.SelectTab then ns.SelectTab(2) end
+    ns.SelectTab(ns.TAB_SESSION)
     return
   end
-  if ns.session then ns.LeaveSession(true) end
-
   local dir = ns.directory[id]
-  -- Default wantParty: true if user is leading a party of 2-5 or explicitly requested party slot;
-  -- if solo and joining an existing directory session with open player slots, apply solo unless wantParty == true.
+  -- A party leader claims a slot, a solo player applies, and an unknown ID starts that session when no host answers.
   if wantParty == nil then
-    if ns.group.InGroup() and ns.group.IsLeader() and not ns.group.InRaid() then
-      wantParty = true
-    elseif dir and dir.partyCount >= dir.maxParties then
-      wantParty = false
-    else
-      wantParty = not dir -- typing an unknown ID assumes leader-join or creating that ID
-    end
+    wantParty = ns.group.InGroup() or not dir
+    if dir and dir.partyCount >= dir.maxParties then wantParty = false end
   end
+  if wantParty and RefusePartyLead() then return end
+  ns.LeaveSession(true)
 
-  if wantParty and ns.group.InRaid() then
-    UIErrorsFrame:AddExternalErrorMessage("Convert your raid to a party of 5 first.")
-    return
-  end
-  if wantParty and ns.group.InGroup() and not ns.group.IsLeader() then
-    wantParty = false
-  end
-
-  local joinMode = (mode == "bench" or mode == "waitlist") and "bench" or "apply"
+  local joinMode = mode == "bench" and "bench" or "apply"
   if not mode and dir and (dir.playerCount or 0) >= dir.maxParties * PARTY_SIZE then
     joinMode = "bench"
   end
 
   local S = NewSessionObject(id, {
-    host = dir and dir.host or nil,
-    bg = dir and dir.bg or ns.form.bg,
-    maxParties = dir and dir.maxParties or ns.form.maxParties or 3,
+    host = dir and dir.host or host,
+    bg = dir and dir.bg,
+    maxParties = dir and dir.maxParties or ns.form.maxParties,
     private = dir == nil,
-    note = dir and dir.note or "",
-    mySlot = nil,
+    note = dir and dir.note,
   })
   S.pendingJoin = true
-  S.pendingWantParty = wantParty
-  S.pendingNote = note or ""
-  S.pendingMode = joinMode
   ns.session = S
   wipe(readyChecks)
-  if ns.ResetSyncState then ns.ResetSyncState() end
+  ns.ResetSyncState()
 
   ns.JoinSessionChannel(S.id)
   StartSessionLoops()
 
-  local function SendJoinPacket()
-    if not (ns.session and ns.session.id == id) then return end
-    local members = ns.group.Roster()
-    local blob = wantParty and EncodeRoster(members, nil) or ""
-    local spec, role, ilvl, rank = ns.GetMySpec(), ns.GetMyRole(), ns.GetMyItemLevel(), ns.GetMyPvPRank()
-    ns.SendSession("JR", "JR", id, wantParty and "1" or "0", ns.class or "", UnitLevel("player") or 60,
-      CleanField(spec), role, ilvl, rank, CleanField(note or ""), blob, joinMode)
-    if dir and dir.host and dir.host ~= ns.me then
-      ns.WhisperUrgent(dir.host, "JR", id, wantParty and "1" or "0", ns.class or "", UnitLevel("player") or 60,
-        CleanField(spec), role, ilvl, rank, CleanField(note or ""), blob, joinMode)
-    end
+  local function Ask()
+    if ns.session == S and S.pendingJoin then SendJoinRequest(S.host, wantParty, note, joinMode) end
   end
+  Ask()
+  C_Timer.After(0.8, Ask) -- the channel join has settled by then
 
-  -- Send right away if channel is already up, and again after channel join settles.
-  if ns.GetSessionChannelNumber() > 0 or (dir and dir.host) then SendJoinPacket() end
-  C_Timer.After(0.8, SendJoinPacket)
-
-  -- If no host answers a typed Session ID within 3s and user wanted to join as party, initialize this ID as Party 1.
-  pendingJoinTimer = C_Timer.NewTimer(3.2, function()
+  local startsOwn = wantParty and not S.host
+  pendingJoinTimer = C_Timer.NewTimer(startsOwn and OWN_ID_WAIT or HOST_WAIT, function()
     pendingJoinTimer = nil
-    if ns.session and ns.session.id == id and ns.session.pendingJoin and wantParty and not dir then
-      ns.session.pendingJoin = false
-      ns.session.host = ns.me
-      ns.session.mySlot = 1
-      ns.session.parties[1] = { leader = ns.me, members = {}, bmNpc = "", bmBg = "", pingMs = ns.WorldLatencyMs(), updatedAt = GetTime() }
-      ns.ReportOwnParty(true)
-      BroadcastSessionHeader()
-      ns.Print(("No running session %s found. Started it as Party 1. Share the ID for Party 2 and Party 3 to join."):format(id))
-      ns.Refresh()
+    if ns.session ~= S or not S.pendingJoin then return end
+    if not startsOwn then
+      ns.LeaveSession(true)
+      UIErrorsFrame:AddExternalErrorMessage(("No host answered for %s. Check the ID or try another session."):format(id))
+      return
     end
+    S.pendingJoin, S.host, S.mySlot = false, ns.me, 1
+    S.parties[1] = NewOwnParty()
+    ns.ReportOwnParty(true)
+    BroadcastSessionHeader()
+    ns.Print(("No running session %s found, so you started it. Share the ID with the other party leaders."):format(id))
+    ns.Refresh()
   end)
 
-  if ns.SelectTab then ns.SelectTab(2) end
+  ns.SelectTab(ns.TAB_SESSION)
   ns.Refresh()
-end
-
-function ns.ApplyToSession(sessionId, mode, note)
-  if not ns.directory[sessionId] then return end
-  ns.JoinSessionById(sessionId, false, note, mode)
 end
 
 -- Lets a player already viewing a session (public or private) hop onto its bench without leaving.
 function ns.JoinCurrentBench(note)
   local S = ns.session
   if not S or S.mySlot then return end
-  local spec, role, ilvl, rank = ns.GetMySpec(), ns.GetMyRole(), ns.GetMyItemLevel(), ns.GetMyPvPRank()
-  local cleanNote = CleanField(note or "")
-  ns.SendSession("JR", "JR", S.id, "0", ns.class or "", UnitLevel("player") or 60,
-    CleanField(spec), role, ilvl, rank, cleanNote, "", "bench")
-  if S.host and S.host ~= ns.me then
-    ns.WhisperUrgent(S.host, "JR", S.id, "0", ns.class or "", UnitLevel("player") or 60,
-      CleanField(spec), role, ilvl, rank, cleanNote, "", "bench")
-  end
+  SendJoinRequest(S.host, false, note, "bench")
   ns.Print(("Joined the bench for %s."):format(S.id))
   ns.Refresh()
 end
@@ -1089,10 +1043,10 @@ function ns.LeaveSession(silent)
   local S = ns.session
   if not S then return end
   StopSessionTimers()
-  if ns.ResetSyncState then ns.ResetSyncState() end
+  ns.ResetSyncState()
 
   if ns.IsPartyLeaderInSession() then
-    ns.SendSession(nil, "PL", S.id, S.mySlot)
+    ns.SendOwnPartyAddon("PL", S.id, S.mySlot) -- the session channel closes below before a queued message leaves
     for _, partner in ipairs(ns.PartnerLeaders()) do
       ns.WhisperUrgent(partner.leader, "PL", S.id, S.mySlot)
     end
@@ -1101,10 +1055,7 @@ function ns.LeaveSession(silent)
       ns.directory[S.id] = nil
     end
   else
-    ns.SendSession(nil, "AW", S.id)
-    if S.host and S.host ~= ns.me then
-      ns.Whisper(S.host, "AW", S.id)
-    end
+    ns.Whisper(S.host, "AW", S.id)
   end
 
   ns.LeaveSessionChannel()
@@ -1116,20 +1067,24 @@ function ns.LeaveSession(silent)
   if not silent then
     ns.Print(("Left session %s."):format(S.id))
   end
-  if ns.SelectTab then ns.SelectTab(1) end
+  ns.SelectTab(ns.TAB_FIND)
   ns.Refresh()
 end
 
 -- Session updates by host ----------------------------------------------------------------------------------------
 
-function ns.SetSessionBG(bg)
-  local S = ns.session
-  if not (S and ns.IsSessionHost()) or not bg then return end
-  S.bg = bg
+local function PublishSessionSettings()
   BroadcastSessionHeader()
   BroadcastDirectory()
   SaveSessionState()
   ns.Refresh()
+end
+
+function ns.SetSessionBG(bg)
+  local S = ns.session
+  if not (S and ns.IsSessionHost()) or not bg then return end
+  S.bg = bg
+  PublishSessionSettings()
 end
 
 function ns.SetSessionSetup(maxParties)
@@ -1142,10 +1097,7 @@ function ns.SetSessionSetup(maxParties)
     return
   end
   S.maxParties = maxParties
-  BroadcastSessionHeader()
-  BroadcastDirectory()
-  SaveSessionState()
-  ns.Refresh()
+  PublishSessionSettings()
 end
 
 function ns.SetSessionPrivate(isPrivate)
@@ -1155,28 +1107,21 @@ function ns.SetSessionPrivate(isPrivate)
   if S.private then
     ns.SendLobby("SD:" .. S.id, "SD", S.id)
     ns.directory[S.id] = nil
-  else
-    BroadcastDirectory()
   end
-  BroadcastSessionHeader()
-  SaveSessionState()
-  ns.Refresh()
+  PublishSessionSettings()
 end
 
 function ns.SetSessionLfm(enabled)
   local S = ns.session
   if not (S and ns.IsSessionHost()) then return end
   S.lfm = enabled == true
-  BroadcastSessionHeader()
-  if not S.private then BroadcastDirectory() end
-  SaveSessionState()
-  ns.Refresh()
+  PublishSessionSettings()
 end
 
 function ns.ChangeSessionNeed(role, class, delta)
   local S = ns.session
   if not (S and ns.IsSessionHost()) then return end
-  role = (role == "TANK" or role == "HEALER" or role == "DAMAGER" or role == "FC" or role == "ANY") and role or "ANY"
+  role = ns.ValidRole(role) or "ANY"
   class = (class and VALID_CLASS_SET[class]) and class or "ANY"
   delta = tonumber(delta) or 0
   if delta == 0 then return end
@@ -1196,20 +1141,14 @@ function ns.ChangeSessionNeed(role, class, delta)
     S.needs[#S.needs + 1] = { role = role, class = class, count = math.min(15, delta) }
   end
   if delta > 0 and not S.lfm then S.lfm = true end
-  BroadcastSessionHeader()
-  if not S.private then BroadcastDirectory() end
-  SaveSessionState()
-  ns.Refresh()
+  PublishSessionSettings()
 end
 
 function ns.ClearSessionNeeds()
   local S = ns.session
   if not (S and ns.IsSessionHost()) then return end
   S.needs = {}
-  BroadcastSessionHeader()
-  if not S.private then BroadcastDirectory() end
-  SaveSessionState()
-  ns.Refresh()
+  PublishSessionSettings()
 end
 
 -- Solo LFG Board (broadcast over CPQ lobby channel) --------------------------------------------------------------
@@ -1248,9 +1187,6 @@ function ns.StartLfg(opts)
     return false
   end
   local role = opts.role or ns.lfgForm.role or ns.GetMyRole()
-  if role ~= "TANK" and role ~= "HEALER" and role ~= "DAMAGER" and role ~= "FC" then
-    role = ns.GetMyRole()
-  end
   ns.lfgForm.role = role
   if role ~= ns.GetMyRole() then ns.SetMyRole(role) end
   local bgs = {}
@@ -1284,11 +1220,7 @@ function ns.InviteFromLfg(name, targetSlot)
   name = ns.Canonical(name)
   if name == "" or name == ns.me then return end
   if ns.session and ns.session.mySlot then
-    if ns.IsPartyLeaderInSession() then
-      ns.InviteToSlot(name, targetSlot)
-    else
-      ns.SuggestInvite(name, targetSlot)
-    end
+    ns.InviteOrSuggest(name, targetSlot)
   elseif ns.group.IsLeader() and not ns.group.InRaid() then
     ns.group.Invite(name)
     ns.Print(("Invited %s to your party."):format(ns.Display(name)))
@@ -1320,93 +1252,57 @@ end
 
 -- Cross-party invites, waitlist invites, overflow, and kicks -----------------------------------------------------
 
-function ns.InviteToSlot(name, targetSlot)
+-- The party an invite goes to: the chosen one, else your own, else the emptiest with room. Refuses with a red line.
+local function ResolveInviteSlot(targetSlot)
   local S = ns.session
-  name = ns.Canonical(name)
-  if not (S and ns.IsPartyLeaderInSession()) or name == "" or name == ns.me then return end
+  local function HasRoom(slot)
+    local party = S.parties[slot]
+    return party and party.leader and #party.members < PARTY_SIZE
+  end
   targetSlot = targetSlot or S.addTarget or 0
-
-  if targetSlot == 0 then
-    local myParty = S.parties[S.mySlot]
-    local myCount = myParty and #(myParty.members or {}) or ns.group.Size()
-    if myCount < PARTY_SIZE then
-      targetSlot = S.mySlot
-    else
-      targetSlot = ns.FindPartyWithRoom(S.mySlot)
-    end
-  end
-
-  if not targetSlot then
-    UIErrorsFrame:AddExternalErrorMessage("All parties in this session are full.")
-    return
-  end
-
+  if targetSlot == 0 then targetSlot = S.mySlot end
   local party = S.parties[targetSlot]
   if not (party and party.leader) then
     UIErrorsFrame:AddExternalErrorMessage(("Party %d has no leader yet."):format(targetSlot))
-    return
+    return nil
   end
-  if #(party.members or {}) >= PARTY_SIZE then
-    local alt = ns.FindPartyWithRoom(targetSlot)
-    if alt then
-      targetSlot = alt
-      party = S.parties[alt]
-    else
-      UIErrorsFrame:AddExternalErrorMessage(("Party %d is full."):format(targetSlot))
-      return
-    end
-  end
+  if HasRoom(targetSlot) then return targetSlot end
+  local slot = ns.FindPartyWithRoom(targetSlot)
+  if not slot then UIErrorsFrame:AddExternalErrorMessage("All parties in this session are full.") end
+  return slot
+end
 
+function ns.InviteToSlot(name, targetSlot)
+  local S = ns.session
+  name = ns.Canonical(name)
+  if not ns.IsPartyLeaderInSession() or name == "" or name == ns.me then return end
+  targetSlot = ResolveInviteSlot(targetSlot)
+  if not targetSlot then return end
   if targetSlot == S.mySlot then
     ns.group.Invite(name)
     ns.Print(("Invited %s to Party %d."):format(ns.Display(name), targetSlot))
   else
-    ns.WhisperUrgent(party.leader, "INV", S.id, name)
-    ns.Print(("Asked %s to invite %s into Party %d."):format(ns.Display(party.leader), ns.Display(name), targetSlot))
+    local leader = S.parties[targetSlot].leader
+    ns.WhisperUrgent(leader, "INV", S.id, name)
+    ns.Print(("Asked %s to invite %s into Party %d."):format(ns.Display(leader), ns.Display(name), targetSlot))
   end
 end
 
-function ns.SuggestInvite(name, targetSlot)
+-- Leaders invite, and other party members suggest the player to that party's leader.
+function ns.InviteOrSuggest(name, targetSlot)
+  if ns.IsPartyLeaderInSession() then return ns.InviteToSlot(name, targetSlot) end
   local S = ns.session
   name = ns.Canonical(name)
   if not (S and S.mySlot) or name == "" or name == ns.me then return end
-  if ns.IsPartyLeaderInSession() then
-    ns.InviteToSlot(name, targetSlot)
-    return
-  end
   if ns.FindPlayerSlot(name) then
     UIErrorsFrame:AddExternalErrorMessage(("%s is already in this session."):format(ns.Display(name)))
     return
   end
-  targetSlot = targetSlot or S.addTarget or 0
-  if targetSlot == 0 then
-    local myParty = S.parties[S.mySlot]
-    if myParty and myParty.leader and #(myParty.members or {}) < PARTY_SIZE then
-      targetSlot = S.mySlot
-    else
-      targetSlot = ns.FindPartyWithRoom(S.mySlot)
-    end
-  end
-  if not targetSlot then
-    UIErrorsFrame:AddExternalErrorMessage("All parties in this session are full.")
-    return
-  end
-  local party = S.parties[targetSlot]
-  if not (party and party.leader) then
-    UIErrorsFrame:AddExternalErrorMessage(("Party %d has no leader yet."):format(targetSlot))
-    return
-  end
-  if #(party.members or {}) >= PARTY_SIZE then
-    local alt = ns.FindPartyWithRoom(targetSlot)
-    if alt then
-      targetSlot, party = alt, S.parties[alt]
-    else
-      UIErrorsFrame:AddExternalErrorMessage(("Party %d is full."):format(targetSlot))
-      return
-    end
-  end
-  ns.WhisperUrgent(party.leader, "SUG", S.id, name, targetSlot)
-  ns.Print(("Suggested %s to %s for Party %d."):format(ns.Display(name), ns.Display(party.leader), targetSlot))
+  targetSlot = ResolveInviteSlot(targetSlot)
+  if not targetSlot then return end
+  local leader = S.parties[targetSlot].leader
+  ns.WhisperUrgent(leader, "SUG", S.id, name, targetSlot)
+  ns.Print(("Suggested %s to %s for Party %d."):format(ns.Display(name), ns.Display(leader), targetSlot))
 end
 
 local function PruneSuggestions()
@@ -1530,7 +1426,7 @@ local function CheckLeaderHandover()
     end
     ns.ReportOwnParty(true)
     if ns.IsSessionHost() then BroadcastSessionHeader() end
-    if ns.CalibratePeers then ns.CalibratePeers() end
+    ns.CalibratePeers()
     ns.Print(("You took over Party %d lead in %s."):format(S.mySlot, S.id))
     ns.Refresh()
   end
@@ -1573,9 +1469,15 @@ local function UpsertWaitlist(S, entry)
   return true
 end
 
+local function SetPartyLeader(slot, leader)
+  local parties = ns.session.parties
+  parties[slot] = parties[slot] or { members = {} }
+  parties[slot].leader = leader
+end
+
 local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p)
   -- Route sync-engine messages directly to Sync.lua first for minimum latency!
-  if ns.OnSyncMessage and ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f, g) then
+  if ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f, g) then
     return
   end
 
@@ -1590,7 +1492,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     return
   elseif kind == "SL" then
     local id = ns.NormalizeSessionId(a)
-    if not id then return end
+    if not id or ns.Canonical(j) ~= sender or (ns.IsSessionHost() and ns.session.id == id) then return end
     local prev = ns.directory[id]
     local isLfm = (o == "1")
     local needs = ns.DecodeNeeds(p)
@@ -1604,7 +1506,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       healers = tonumber(g) or 0,
       dps = tonumber(h) or 0,
       waitCount = tonumber(i) or 0,
-      host = ns.Canonical(j ~= "" and j or sender),
+      host = sender,
       hostClass = k ~= "" and k or nil,
       status = (l == "queued" or l == "inbg" or l == "queueing") and l or "forming",
       note = ns.Plain(m),
@@ -1633,7 +1535,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     return
   elseif kind == "LG" then
     local now = GetTime()
-    local role = (d == "TANK" or d == "HEALER" or d == "DAMAGER" or d == "FC") and d or "DAMAGER"
+    local role = ns.ValidRole(d) or "DAMAGER"
     local prev = ns.lfg[sender]
     local entry = {
       name = sender,
@@ -1672,7 +1574,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     return
   elseif kind == "SD" then
     local id = ns.NormalizeSessionId(a)
-    if id and ns.directory[id] then
+    if id and ns.directory[id] and ns.directory[id].host == sender then
       ns.directory[id] = nil
       ns.Refresh()
     end
@@ -1693,7 +1595,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     local id = ns.NormalizeSessionId(a)
     local slot = tonumber(b)
     local entry = id and ns.directory[id]
-    if not (entry and slot and slot >= 1 and slot <= 3) then return end
+    if not (entry and entry.host == sender and slot and slot >= 1 and slot <= 3) then return end
     entry.parties = entry.parties or {}
     if c and c ~= "" then
       entry.parties[slot] = { leader = ns.Canonical(c), members = DecodeRoster(d) }
@@ -1707,11 +1609,12 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     -- Own party leader synced us into their session automatically!
     local id = ns.NormalizeSessionId(a)
     local slot = tonumber(d)
-    if not (id and slot) then return end
+    if not (id and slot) or id == ns.leftSessionId or select(3, ns.group.Roster()) ~= sender then return end
+    ns.StopLfg(true)
     if ns.session and ns.session.id == id then
-      if ns.lfgSelf then ns.StopLfg(true) end
       ns.session.pendingJoin = false
       ns.session.mySlot = slot
+      SetPartyLeader(slot, sender)
       ns.session.bg = b ~= "" and b or ns.session.bg
       ns.session.maxParties = tonumber(c) == 2 and 2 or 3
       ns.session.host = f ~= "" and ns.Canonical(f) or ns.session.host
@@ -1720,7 +1623,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       ns.Refresh()
       return
     end
-    if ns.lfgSelf then ns.StopLfg(true) end
+    ns.LeaveSession(true)
     local S = NewSessionObject(id, {
       host = f ~= "" and ns.Canonical(f) or sender,
       bg = b ~= "" and b or nil,
@@ -1728,12 +1631,13 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       mySlot = slot,
     })
     ns.session = S
+    SetPartyLeader(slot, sender)
     ns.JoinSessionChannel(id)
     StartSessionLoops()
     SaveSessionState()
     ns.SendOwnPartyAddon("MP", id, ns.WorldLatencyMs())
     ns.Print(("Joined your party's session %s. Session chat: %s."):format(id, S.channel))
-    if ns.SelectTab then ns.SelectTab(2) end
+    ns.SelectTab(ns.TAB_SESSION)
     ns.Refresh()
     return
   elseif kind == "MP" and (distribution == "PARTY" or distribution == "RAID") then
@@ -1747,30 +1651,26 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
 
   local S = ns.session
   if not S or ns.NormalizeSessionId(a) ~= S.id then return end
+  local senderSlot = ns.FindLeaderSlot(sender)
+  local trusted = senderSlot ~= nil or sender == S.host
 
   if kind == "SR" then
     if ns.IsSessionHost() then
       BroadcastSessionHeader(sender)
       BroadcastWaitlist(sender)
     end
-    if ns.IsPartyLeaderInSession() then
-      local p = S.parties[S.mySlot]
-      if p then
-        ns.WhisperLatest("PR:" .. S.mySlot, sender, "PR", S.id, S.mySlot, p.leader,
-          p.inRaid and "1" or "0", p.bmNpc or "", p.bmBg or "", p.pingMs or 0, EncodeRoster(p.members or {}, readyChecks))
-      end
-    end
+    if ns.IsPartyLeaderInSession() then WhisperPartyReport(sender, S.mySlot) end
   elseif kind == "JR" then
-    -- Only host assigns new party slots and accepts applicants; every leader responds if host is absent.
+    -- A leader asks again after a reload and while the channel join settles, so they keep the slot they have.
     if not ns.IsSessionHost() then return end
     local wantParty = (b == "1")
-    local openSlot = wantParty and ns.FindOpenPartySlot() or nil
+    local openSlot = wantParty and (senderSlot or ns.FindOpenPartySlot()) or nil
     if openSlot then
       local roster = DecodeRoster(j)
       if #roster == 0 then
         roster[1] = {
           name = sender, class = c ~= "" and c or nil, level = tonumber(d) or 60,
-          spec = e or "", role = (f ~= "" and f or "DAMAGER"), ilvl = tonumber(g) or 0,
+          spec = e or "", role = ns.ValidRole(f) or "DAMAGER", ilvl = tonumber(g) or 0,
           rank = tonumber(h) or 0, online = true, afk = false, deserterUntil = 0,
         }
       end
@@ -1778,34 +1678,19 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
         leader = sender, members = roster, bmNpc = "", bmBg = "", pingMs = 0, updatedAt = GetTime(),
       }
       BroadcastSessionHeader()
-      for kSlot = 1, S.maxParties do
-        local p = S.parties[kSlot]
-        if p and p.leader then
-          ns.WhisperLatest("PR:" .. kSlot, sender, "PR", S.id, kSlot, p.leader,
-            p.inRaid and "1" or "0", p.bmNpc or "", p.bmBg or "", p.pingMs or 0, EncodeRoster(p.members or {}))
-        end
-      end
-      BroadcastWaitlist(sender)
+      WelcomePlayer(sender)
       BroadcastDirectory()
-      if ns.CalibratePeers then ns.CalibratePeers() end
-      ns.Print(("%s joined as Party %d leader."):format(ns.Display(sender), openSlot))
+      ns.CalibratePeers()
+      if not senderSlot then ns.Print(("%s joined as Party %d leader."):format(ns.Display(sender), openSlot)) end
     else
-      local reqMode = (k == "bench" or k == "waitlist") and "bench" or (k == "apply" and "apply")
-        or (wantParty and "bench" or "apply")
+      local reqMode = (k == "bench" or wantParty) and "bench" or "apply"
       local isNew = UpsertWaitlist(S, {
         name = sender, class = c ~= "" and c or nil, level = tonumber(d) or 60,
-        spec = e or "", role = (f ~= "" and f or "DAMAGER"), ilvl = tonumber(g) or 0,
+        spec = e or "", role = ns.ValidRole(f) or "DAMAGER", ilvl = tonumber(g) or 0,
         rank = tonumber(h) or 0, mode = reqMode,
         since = GetTime(), note = ns.Plain(i),
       })
-      BroadcastSessionHeader(sender)
-      for kSlot = 1, S.maxParties do
-        local p = S.parties[kSlot]
-        if p and p.leader then
-          ns.WhisperLatest("PR:" .. kSlot, sender, "PR", S.id, kSlot, p.leader,
-            p.inRaid and "1" or "0", p.bmNpc or "", p.bmBg or "", p.pingMs or 0, EncodeRoster(p.members or {}))
-        end
-      end
+      WelcomePlayer(sender)
       BroadcastWaitlist()
       BroadcastDirectory()
       if isNew then
@@ -1814,22 +1699,6 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
           ns.Display(sender), verb, ns.ShortSpec(e), ns.ClassName(c)))
         PlaySound(SOUND_APPLICANT)
       end
-    end
-    ns.Refresh()
-  elseif kind == "AP" then
-    if not ns.IsSessionHost() then return end
-    local isNew = UpsertWaitlist(S, {
-      name = sender, class = c ~= "" and c or nil, level = tonumber(d) or 60,
-      spec = e or "", role = (f ~= "" and f or "DAMAGER"), ilvl = tonumber(g) or 0,
-      rank = tonumber(h) or 0, mode = (b == "bench" or b == "waitlist") and "bench" or "apply",
-      since = GetTime(), note = ns.Plain(i),
-    })
-    BroadcastSessionHeader(sender)
-    BroadcastWaitlist()
-    BroadcastDirectory()
-    if isNew then
-      ns.Print(("%s applied to %s (%s %s)."):format(ns.Display(sender), S.id, ns.ShortSpec(e), ns.ClassName(c)))
-      PlaySound(SOUND_APPLICANT)
     end
     ns.Refresh()
   elseif kind == "AW" then
@@ -1852,6 +1721,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       end
     end
   elseif kind == "SS" then
+    if ns.Canonical(b) ~= sender or ns.IsSessionHost() or not (trusted or S.pendingJoin) then return end
     if pendingJoinTimer then pendingJoinTimer:Cancel(); pendingJoinTimer = nil end
     S.pendingJoin = false
     S.host = ns.Canonical(b)
@@ -1862,28 +1732,26 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     if j ~= nil then S.lfm = (j == "1") end
     if k ~= nil then S.needs = ns.DecodeNeeds(k) end
     local leaders = { g, h, i }
-    local wasMySlot = S.mySlot
+    local wasMySlot, wasLeader = S.mySlot, ns.IsPartyLeaderInSession()
     S.mySlot = nil
     for slot = 1, S.maxParties do
       local ldr = leaders[slot] and leaders[slot] ~= "" and ns.Canonical(leaders[slot]) or nil
       if ldr then
-        S.parties[slot] = S.parties[slot] or { members = {} }
-        S.parties[slot].leader = ldr
+        SetPartyLeader(slot, ldr)
         if ldr == ns.me then S.mySlot = slot end
       else
         S.parties[slot] = nil
       end
     end
-    if not S.mySlot then
-      local foundSlot = ns.FindPlayerSlot(ns.me)
-      if foundSlot then S.mySlot = foundSlot end
-    end
-    if S.mySlot and ns.lfgSelf then ns.StopLfg(true) end
+    S.mySlot = S.mySlot or ns.FindPlayerSlot(ns.me) or ns.FindLeaderSlot(select(3, ns.group.Roster()))
+    -- A host that reloaded lists no partner parties, so their leaders ask for a slot again.
+    if wasLeader and not S.mySlot then SendJoinRequest(sender, true, "", "apply") end
+    if S.mySlot then ns.StopLfg(true) end
     if S.mySlot and S.mySlot ~= wasMySlot and ns.IsPartyLeaderInSession() then
       ns.QueuePartyInspects()
       ns.ReportOwnParty(true)
       if ns.group.InGroup() then ns.ShareChannelToParty() end
-      if ns.CalibratePeers then ns.CalibratePeers() end
+      ns.CalibratePeers()
     end
     SaveSessionState()
     ns.Refresh()
@@ -1891,8 +1759,9 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     local slot = tonumber(b)
     if not (slot and slot >= 1 and slot <= 3) then return end
     local ldr = ns.Canonical(c)
-    local prev = S.parties[slot]
-    local p = prev or {}
+    local p = S.parties[slot] or {}
+    local fromLeader = ldr == sender and (p.leader == sender or (not p.leader and not ns.IsSessionHost()))
+    if not (fromLeader or sender == S.host) then return end
     p.leader = ldr
     p.inRaid = (d == "1")
     p.bmNpc = e or ""
@@ -1901,7 +1770,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     p.members = DecodeRoster(h)
     p.updatedAt = GetTime()
     S.parties[slot] = p
-    if p.bmNpc ~= "" and p.bmBg ~= "" and ns.db then
+    if p.bmNpc ~= "" and p.bmNpc ~= "0" and p.bmBg ~= "" then
       ns.db.battlemasters[p.bmNpc] = p.bmBg
     end
     for _, mem in ipairs(p.members) do
@@ -1909,11 +1778,12 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
     end
     ns.Refresh()
   elseif kind == "WL" then
+    if not trusted then return end
     S.waitlist = DecodeWaitlist(b)
     ns.Refresh()
   elseif kind == "PL" then
     local slot = tonumber(b)
-    if slot and S.parties[slot] and S.parties[slot].leader == sender then
+    if slot and slot == senderSlot then
       S.parties[slot] = nil
       if S.mySlot == slot and not ns.IsPartyLeaderInSession() then
         -- Own party leader left the session: leave the session and its chat channel.
@@ -1931,7 +1801,7 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
   elseif kind == "TAKE" then
     local slot = tonumber(b)
     local oldLeader = ns.Canonical(c or "")
-    if slot and S.parties[slot] then
+    if slot and S.parties[slot] and S.parties[slot].leader == oldLeader and ns.FindPlayerSlot(sender) == slot then
       S.parties[slot].leader = sender
       if S.host == oldLeader then S.host = sender end
       if S.mySlot == slot and sender ~= ns.me and not ns.group.InGroup() then
@@ -1940,11 +1810,11 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
         return
       end
       ns.Print(("%s took over Party %d lead."):format(ns.Display(sender), slot))
-      if ns.CalibratePeers then ns.CalibratePeers() end
+      ns.CalibratePeers()
       ns.Refresh()
     end
   elseif kind == "INV" then
-    if not ns.IsPartyLeaderInSession() then return end
+    if not (senderSlot and ns.IsPartyLeaderInSession()) then return end
     local target = ns.Canonical(b)
     if target ~= "" and ns.group.Size() < PARTY_SIZE then
       ns.group.Invite(target)
@@ -1972,9 +1842,9 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       ns.Refresh()
     end
   elseif kind == "KICK" then
-    if not ns.IsPartyLeaderInSession() then return end
+    if not (senderSlot and ns.IsPartyLeaderInSession()) then return end
     local target = ns.Canonical(b)
-    if target ~= "" then
+    if target ~= "" and target ~= ns.me and ns.FindPlayerSlot(target) == S.mySlot then
       pendingKick = { from = sender, target = target, at = GetTime() }
       ns.Print(("%s asked to remove %s from Party %d. Confirm in the window."):format(
         ns.Display(sender), ns.Display(target), S.mySlot))
@@ -1982,13 +1852,13 @@ local function OnSessionMessage(distribution, sender, kind, a, b, c, d, e, f, g,
       ns.Refresh()
     end
   elseif kind == "K" then
-    if ns.IsPartyLeaderInSession() then
+    if senderSlot and ns.IsPartyLeaderInSession() then
       ns.Alert(("%s started a ready check. Press Ready Check for Party %d."):format(
         ns.Display(sender), S.mySlot), YELLOW_FONT_COLOR)
       PlaySound(SOUNDKIT.READY_CHECK)
     end
   elseif kind == "A" then
-    if ns.IsPartyLeaderInSession() and b and b ~= "" then
+    if ns.IsPartyLeaderInSession() and ns.FindPlayerSlot(sender) and b and b ~= "" then
       ns.SendPartyChat(("%s: %s"):format(ns.Display(sender), ns.Plain(b)))
     end
   end
@@ -2015,9 +1885,7 @@ function ns.OnSessionChannelReady()
 end
 
 function ns.OnSelfProfileChanged()
-  if ns.session and ns.IsPartyLeaderInSession() then
-    ns.ReportOwnParty()
-  end
+  ScheduleOwnPartyReport()
   if ns.lfgSelf then
     ns.lfgSelf.role = ns.GetMyRole()
     ns.lfgForm.role = ns.lfgSelf.role
@@ -2025,20 +1893,14 @@ function ns.OnSelfProfileChanged()
   end
 end
 
-function ns.OnInspectUpdated()
-  if ns.session and ns.IsPartyLeaderInSession() then
-    ns.ReportOwnParty()
-  end
-end
+ns.OnInspectUpdated = ScheduleOwnPartyReport
 
 function ns.RestoreSavedSession()
-  local saved = ns.db and ns.db.savedSession
-  if not saved or not saved.id then return end
-  if GetServerTime() - (saved.savedAt or 0) > RELOAD_TTL then
-    ns.db.savedSession = nil
-    return
-  end
-  if saved.mySlot and saved.host ~= ns.me and not ns.group.InGroup() then
+  local saved = ns.db.savedSession
+  if not saved then return end
+  local expired = GetServerTime() - saved.savedAt > RELOAD_TTL
+  local partyGone = saved.mySlot and not saved.leads and not ns.group.InGroup()
+  if expired or partyGone then
     ns.db.savedSession = nil
     return
   end
@@ -2048,7 +1910,8 @@ function ns.RestoreSavedSession()
       private = saved.private, lfm = saved.lfm, needs = saved.needs, note = saved.note,
     })
   else
-    ns.JoinSessionById(saved.id, ns.group.IsLeader() and not ns.group.InRaid(), saved.note)
+    ns.JoinSessionById(saved.id, saved.leads == true and ns.group.IsLeader() and not ns.group.InRaid(), nil, nil,
+      saved.host ~= ns.me and saved.host or nil)
   end
 end
 
@@ -2099,22 +1962,16 @@ end
 
 -- Overflow hook on Blizzard's InviteUnit -------------------------------------------------------------------------
 
-local forwardingInvite = false
 hooksecurefunc(C_PartyInfo, "InviteUnit", function(name)
-  if forwardingInvite then return end
   local S = ns.session
-  if not (S and ns.IsPartyLeaderInSession()) then return end
-  if ns.group.InRaid() or ns.group.Size() < PARTY_SIZE then return end
+  if not ns.IsPartyLeaderInSession() or ns.group.InRaid() or ns.group.Size() < PARTY_SIZE then return end
   local target = ns.Canonical(name)
-  if target == "" or target == ns.me then return end
   local alt = ns.FindPartyWithRoom(S.mySlot)
-  if alt and S.parties[alt] and S.parties[alt].leader then
-    forwardingInvite = true
-    ns.WhisperUrgent(S.parties[alt].leader, "INV", S.id, target)
-    ns.Print(("Party %d is full. Forwarded invite for %s to Party %d (%s)."):format(
-      S.mySlot, ns.Display(target), alt, ns.Display(S.parties[alt].leader)))
-    forwardingInvite = false
-  end
+  if target == "" or target == ns.me or not alt then return end
+  local leader = S.parties[alt].leader
+  ns.WhisperUrgent(leader, "INV", S.id, target)
+  ns.Print(("Party %d is full. Forwarded invite for %s to Party %d (%s)."):format(
+    S.mySlot, ns.Display(target), alt, ns.Display(leader)))
 end)
 
 -- Events ---------------------------------------------------------------------------------------------------------
@@ -2123,6 +1980,7 @@ local function OnRosterChanged()
   if ns.lfgSelf and ns.group.InGroup() then
     ns.StopLfg(true)
   end
+  if not ns.group.InGroup() then ns.leftSessionId = nil end
   local S = ns.session
   if S and S.inBattle then return CountInside(false) end
   if not S then return ns.Refresh() end
@@ -2154,15 +2012,12 @@ local function OnReadyCheckEvent(event)
   ns.Refresh()
 end
 
-ns.OnRosterChanged = OnRosterChanged
-ns.OnReadyCheckEvent = OnReadyCheckEvent
-
 local events = CreateFrame("Frame")
 events:SetScript("OnEvent", function(_, event)
   if event == "GROUP_ROSTER_UPDATE" or event == "PARTY_LEADER_CHANGED" then
     OnRosterChanged()
   elseif event == "PLAYER_FLAGS_CHANGED" or event == "UNIT_AURA" or event == "UNIT_CONNECTION" then
-    if ns.session and ns.IsPartyLeaderInSession() then ns.ReportOwnParty() end
+    ScheduleOwnPartyReport()
   elseif event == "PLAYER_ENTERING_WORLD" then
     local S = ns.session
     if not S then return end
@@ -2172,7 +2027,7 @@ events:SetScript("OnEvent", function(_, event)
       C_Timer.After(INSIDE_CHECK_DELAY, function() CountInside(true) end)
     elseif S.inBattle then
       S.inBattle, S.insideSummary = false, nil
-      if ns.ResetSyncState then ns.ResetSyncState() end
+      ns.ResetSyncState()
     end
     ns.Refresh()
   elseif event == "ZONE_CHANGED_NEW_AREA" then
@@ -2189,7 +2044,6 @@ end)
 local MENU_TAGS = { "MENU_UNIT_PLAYER", "MENU_UNIT_PARTY", "MENU_UNIT_RAID_PLAYER", "MENU_UNIT_FRIEND", "MENU_UNIT_TARGET", "MENU_UNIT_FOCUS" }
 
 local function InstallUnitMenus()
-  if not (Menu and Menu.ModifyMenu) then return end
   for _, tag in ipairs(MENU_TAGS) do
     Menu.ModifyMenu(tag, function(_, rootDescription, contextData)
       if not (ns.session and ns.session.mySlot and contextData) then return end
@@ -2210,12 +2064,7 @@ local function InstallUnitMenus()
       local btn = MenuUtil.CreateButton(label, function()
         if not ok or not full then return end
         C_Timer.After(0, function()
-          local target = ns.session and ns.session.addTarget or 0
-          if ns.IsPartyLeaderInSession() then
-            ns.InviteToSlot(full, target)
-          else
-            ns.SuggestInvite(full, target)
-          end
+          ns.InviteOrSuggest(full)
         end)
       end)
       if not ok then

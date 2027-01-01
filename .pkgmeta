@@ -7,3 +7,4 @@ manual-changelog:
 ignore:
   - release-please-config.json
   - HANDOFF.md
+  - tests

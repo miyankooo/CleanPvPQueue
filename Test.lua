@@ -48,8 +48,6 @@ local function MakeMockParty(slot, bg)
     bmNpc = "99900" .. slot,
     bmBg = bg or "Warsong Gulch",
     pingMs = tpl.pingMs,
-    syncRttMs = 12,
-    syncAt = GetTimePreciseSec(),
     updatedAt = GetTime(),
   }
 end
@@ -329,7 +327,7 @@ local function StartTest(maxParties)
 
   ns.ReportOwnParty(true)
   ns.Open()
-  ns.SelectTab(2)
+  ns.SelectTab(ns.TAB_SESSION)
   ns.Print(("Solo test mode active (%dx5 %s, zero real network traffic). Open any battlemaster and press Start Queue."):format(maxParties, bg))
   ns.Print("Test commands: /cpq test yes, /cpq test no, /cpq test solo, /cpq test suggest, /cpq test kick, /cpq test ready, /cpq test 3, /cpq test off.")
 end
@@ -341,8 +339,8 @@ local function StopTest()
   end
   active = false
   ns.testMode = false
-  if ns.lfgSelf then ns.StopLfg(true) end
-  if ns.session then ns.LeaveSession(true) end
+  ns.StopLfg(true)
+  ns.LeaveSession(true)
   for id, e in pairs(ns.directory) do
     if e.isTest then ns.directory[id] = nil end
   end
@@ -351,7 +349,7 @@ local function StopTest()
   end
   for _, tpl in pairs(mockLeaders) do ns.peers[tpl.leader] = nil end
   RestoreInterceptors()
-  if ns.db then ns.db.savedSession = nil end
+  ns.db.savedSession = nil
   ns.Refresh()
   ns.Print("Solo test mode stopped.")
 end
@@ -379,8 +377,8 @@ function ns.HandleTestCommand(arg)
     end
   elseif arg == "solo" then
     if not active then StartTest(2) end
-    if ns.session then ns.LeaveSession(true) end
-    if ns.SelectTab then ns.SelectTab(3) end
+    ns.LeaveSession(true)
+    ns.SelectTab(ns.TAB_PLAYERS)
     ns.Print("Test mode switched to solo LFG view (zero real network traffic).")
   elseif arg == "suggest" then
     if not active then StartTest(2) end

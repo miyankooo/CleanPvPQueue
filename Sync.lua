@@ -1,6 +1,6 @@
 local _, ns = ...
 
--- Synchronized queueing engine (Forever 1.60.1, UI build 71542):
+-- Synchronized queueing engine (Forever 1.60.1, UI build 71619):
 -- 1. Direct whisper NTP-style PING/PONG clock calibration using GetTimePreciseSec(), cancelling asymmetric
 --    link latencies and eliminating GetServerTime() integer-second jitter and 2-hop hub relay delays.
 -- 2. True 3-hop battlemaster latency compensation: Blizzard's PVPHelper.lua (lines 22-47) queues in two
@@ -41,6 +41,8 @@ local PING_GOOD, PING_CLOSE, PING_KEEP = 40, 10, 10 -- post 12-16 leader ping th
 local QUEUE_ICON = 132051 -- interface/gossipframe/battlemastergossipicon.blp
 local QUEUE_WORDS = { "battle", "schlacht", "bataille", "batalla", "battaglia", "batalha" }
 
+local SYNC_KINDS = tInvert({ "GO", "GOL", "GOA", "GOE", "ABORT", "RESET", "BM", "Q", "POP", "V", "VER" })
+
 local VERDICTS = {
   yes = { "Same battleground. Press Enter Battle.", GREEN_FONT_COLOR, SOUNDKIT.READY_CHECK },
   no = { "Different battlegrounds. Press Leave Queue.", RED_FONT_COLOR, SOUNDKIT.RAID_WARNING },
@@ -71,18 +73,14 @@ local function EffectiveRttSec()
   return netRtt
 end
 
-function ns.EffectiveLatencyMs()
-  return math.floor(EffectiveRttSec() * 1000 + 0.5)
-end
-
 -- Battlemaster detection (including already-open gossip & text-based first-visit BG inference) -------------------
 
 local bmNpc, bmBg, lastBmNpc, lastBmOpt
 
 local function QueueOptionId()
-  local options = C_GossipInfo and C_GossipInfo.GetOptions and C_GossipInfo.GetOptions()
+  local options = C_GossipInfo.GetOptions()
   if not options or #options == 0 then return nil end
-  local learned = bmNpc and ns.db and ns.db.bmOptions and ns.db.bmOptions[bmNpc]
+  local learned = bmNpc and ns.db.bmOptions[bmNpc]
   if learned then
     for _, opt in ipairs(options) do
       if opt.gossipOptionID == learned then return learned end
@@ -106,7 +104,7 @@ end
 
 local function InferBgFromGossip()
   local npcName = ns.SafeString(UnitName("npc")) or ""
-  local gossipText = C_GossipInfo and C_GossipInfo.GetText and ns.SafeString(C_GossipInfo.GetText()) or ""
+  local gossipText = ns.SafeString(C_GossipInfo.GetText()) or ""
   local hay = (npcName .. " " .. gossipText):lower()
   if hay == " " then return "" end
   for _, bgName in ipairs(ns.Battlegrounds()) do
@@ -117,26 +115,28 @@ local function InferBgFromGossip()
   return ""
 end
 
-local function SyncOpenGossipState()
-  if GossipFrame and GossipFrame:IsShown() and QueueOptionId() then
-    if not bmNpc then
-      local guid = ns.SafeString(UnitGUID("npc"))
-      bmNpc = guid and select(6, strsplit("-", guid)) or "0"
-      lastBmNpc = bmNpc
-    end
-    local known = (bmNpc ~= "0" and ns.db and ns.db.battlemasters[bmNpc]) or ""
-    bmBg = known ~= "" and known or InferBgFromGossip()
-    if bmNpc ~= "0" and bmBg ~= "" and ns.db and not ns.db.battlemasters[bmNpc] then
-      ns.db.battlemasters[bmNpc] = bmBg
-    end
-  end
+local function ReadBattlemaster()
+  local guid = ns.SafeString(UnitGUID("npc"))
+  bmNpc = guid and select(6, strsplit("-", guid)) or "0"
+  lastBmNpc = bmNpc
+  bmBg = ns.db.battlemasters[bmNpc] or InferBgFromGossip()
+  if bmNpc ~= "0" and bmBg ~= "" then ns.db.battlemasters[bmNpc] = bmBg end
 end
 
 function ns.GetLocalBattlemaster()
   if ns.IsLocalQueued() then return "", "" end
-  SyncOpenGossipState()
-  if bmNpc then return bmNpc, bmBg or (ns.db and ns.db.battlemasters[bmNpc]) or "" end
-  return "", ""
+  if not bmNpc and GossipFrame:IsShown() and QueueOptionId() then ReadBattlemaster() end
+  return bmNpc or "", bmBg or ""
+end
+
+-- The battlemaster and battleground a party stands at: read live for the party you lead, else as its leader reported.
+function ns.PartyBattlemaster(slot)
+  local S = ns.session
+  if slot == S.mySlot and ns.IsPartyLeaderInSession() then return ns.GetLocalBattlemaster() end
+  local party = S.parties[slot]
+  local npc = party.bmNpc or ""
+  local bg = party.bmBg or ""
+  return npc, bg ~= "" and bg or ns.db.battlemasters[npc] or ""
 end
 
 local function MyQueueState()
@@ -189,15 +189,9 @@ function ns.CalibratePeers(samples)
 end
 
 function ns.PeerSyncLabel(leader)
-  if leader == ns.me then
-    return observedBmRtt and ("BM %dms"):format(ns.EffectiveLatencyMs()) or ("Ping %dms"):format(ns.WorldLatencyMs())
-  end
   local peer = ns.peers[leader]
-  if not peer or not peer.rtt then return "Syncing" end
-  local age = GetTimePreciseSec() - (peer.at or 0)
-  local halfMs = math.floor(peer.rtt * 500 + 0.5)
-  if age > 90 then return ("Sync %dms (old)"):format(halfMs) end
-  return ("Synced ±%dms"):format(halfMs)
+  if not peer or not peer.rtt then return "Measuring" end
+  return ("Within %d ms"):format(math.floor(peer.rtt * 500 + 0.5))
 end
 
 -- PVPReadyDialog Combat-Safe Overlay (NO -> Leave Queue, Pending -> Wait) ----------------------------------------
@@ -206,11 +200,9 @@ local popWaitBtn, popLeaveSecure, popBlockBtn
 local popWaitUntil = 0
 
 local function EnsurePopOverlays()
-  if popWaitBtn or InCombatLockdown() or not _G.PVPReadyDialog then return end
-  local dialog = _G.PVPReadyDialog
-  local enter = dialog.enterButton or _G.PVPReadyDialogEnterBattleButton
-  local leave = dialog.leaveButton or _G.PVPReadyDialogLeaveQueueButton
-  if not (enter and leave) then return end
+  if popWaitBtn or InCombatLockdown() or not PVPReadyDialog then return end
+  local dialog = PVPReadyDialog
+  local enter, leave = dialog.enterButton, dialog.leaveButton
 
   popWaitBtn = CreateFrame("Button", nil, dialog, "UIPanelButtonTemplate")
   popWaitBtn:SetAllPoints(enter)
@@ -239,7 +231,7 @@ local function EnsurePopOverlays()
   popBlockBtn:Hide()
 
   dialog:HookScript("OnShow", function()
-    if ns.UpdatePopGuard then ns.UpdatePopGuard() end
+    ns.UpdatePopGuard()
   end)
 end
 
@@ -326,13 +318,7 @@ function ns.ResetSyncState()
 end
 
 local function ActivePartyCount()
-  local S = ns.session
-  if not S then return 0 end
-  local n = 0
-  for k = 1, S.maxParties do
-    if S.parties[k] and S.parties[k].leader then n = n + 1 end
-  end
-  return n
+  return #ns.AllSessionLeaders()
 end
 
 local function SpreadOf(tbl)
@@ -508,8 +494,7 @@ local function FireAutoQueue(go)
   local S = ns.session
   if not (S and ns.IsPartyLeaderInSession()) then return end
 
-  SyncOpenGossipState()
-  local opt = bmNpc and QueueOptionId()
+  local opt = ns.GetLocalBattlemaster() ~= "" and QueueOptionId()
   if not opt then
     ns.Alert("Queue now. Click the battlemaster queue option.", GREEN_FONT_COLOR, 3)
     PlaySound(SOUNDKIT.RAID_WARNING)
@@ -597,7 +582,7 @@ local function BeginLocalAttempt(attemptId, starter, localTarget, isLeader)
     ns.SendPartyChat(("All parties queue together in %d seconds. Wait for the verdict."):format(math.ceil(remaining)))
     ns.SendOwnPartyAddon("GOE", ns.session.id, attemptId, math.ceil(remaining))
   end
-  if ns.Open and not InCombatLockdown() and not (ns.session and ns.session.inBattle) then ns.Open() end
+  if not InCombatLockdown() and not (ns.session and ns.session.inBattle) then ns.Open() end
   ns.Refresh()
 end
 
@@ -723,104 +708,38 @@ function ns.GetLeaderPingAdvice()
   return { ok = ok, step = step, gap = gap, hi = hi, swaps = swaps, dropSlot = drop and drop.out.slot or nil, label = label }
 end
 
--- Structured Pre-Flight Readiness Checks (transparent for leaders AND party members) -----------------------------
+-- Next step and queue blockers (one line, the same for leaders and members) ----------------------------------------
 
-function ns.GetReadinessChecks()
-  local S = ns.session
-  if not S then return nil end
-
-  local activeN, bmReadyN, bmBgs, missingBm = 0, 0, {}, {}
-  local anyRaid, anyStaleSync, worstHalfMs = false, false, 0
-  local nowPrecise = GetTimePreciseSec()
-
-  for k = 1, S.maxParties do
-    local p = S.parties[k]
-    if p and p.leader then
-      activeN = activeN + 1
-      if p.inRaid then anyRaid = true end
-      local npc = (k == S.mySlot) and select(1, ns.GetLocalBattlemaster()) or (p.bmNpc or "")
-      local bg = (k == S.mySlot) and select(2, ns.GetLocalBattlemaster()) or (p.bmBg or (npc ~= "" and ns.db.battlemasters[npc]) or "")
-      if npc ~= "" then
-        bmReadyN = bmReadyN + 1
-        if bg ~= "" then bmBgs[bg] = true end
-      else
-        missingBm[#missingBm + 1] = "P" .. k
-      end
-      if p.leader ~= ns.me then
-        local peer = ns.peers[p.leader]
-        if peer and peer.rtt and (nowPrecise - (peer.at or 0)) < 90 then
-          worstHalfMs = math.max(worstHalfMs, math.floor(peer.rtt * 500 + 0.5))
-        elseif p.syncRttMs and p.syncRttMs > 0 then
-          worstHalfMs = math.max(worstHalfMs, p.syncRttMs)
-        else
-          anyStaleSync = true
-        end
-      end
-    end
+-- What still keeps the whole session from queueing, with the step it belongs to, or nil once every party is ready.
+local function SessionBlocker()
+  if ActivePartyCount() < 2 then
+    return ns.IsSessionHost() and "Press Copy ID and send it to another party leader." or "Waiting for a second party.", 1
   end
-
-  local bgCount, singleBg = 0, nil
-  for bg in pairs(bmBgs) do bgCount = bgCount + 1; singleBg = bg end
-  local bgMismatch = bgCount > 1
-
   local bracket = ns.SessionBracketProblem()
-  local deserters = ns.SessionDeserters()
-  local offline = ns.SessionOfflineMembers()
-  local pingAdvice = ns.GetLeaderPingAdvice()
-
-  local partiesOk = activeN >= 2
-  local partiesLabel = ("%d/%d parties"):format(activeN, S.maxParties)
-
-  local clocksOk = (activeN >= 2) and (not anyStaleSync)
-  local clocksLabel = activeN < 2 and "Clocks waiting"
-    or anyStaleSync and "Clocks syncing"
-    or ("Clocks ±%dms"):format(worstHalfMs)
-
-  local bmOk = (activeN >= 2) and (bmReadyN == activeN) and (not bgMismatch) and (not anyRaid)
-  local bmLabel
-  if anyRaid then
-    bmLabel = "Convert raid to party"
-  elseif bgMismatch then
-    bmLabel = "Different battlegrounds"
-  elseif bmReadyN == activeN and activeN > 0 then
-    bmLabel = singleBg and ("%d/%d at %s"):format(bmReadyN, activeN, singleBg) or ("%d/%d at battlemaster"):format(bmReadyN, activeN)
-  else
-    bmLabel = ("Need battlemaster: %s"):format(table.concat(missingBm, ", "))
-  end
-
-  local healthOk = (not bracket) and (#deserters == 0) and (#offline == 0)
-  local healthLabel = "Clear"
+  if bracket then return bracket, 1 end
+  local deserters, mins = ns.SessionDeserters()
   if #deserters > 0 then
-    healthLabel = "Deserter: " .. deserters[1]
-  elseif #offline > 0 then
-    healthLabel = "Offline: " .. offline[1]
-  elseif bracket then
-    healthLabel = "Level bracket mismatch"
+    return ("%s %s Deserter (%d min)."):format(table.concat(deserters, ", "), #deserters == 1 and "has" or "have", mins), 1
   end
+  local offline = ns.SessionOfflineMembers()
+  if #offline > 0 then return ("Offline: %s."):format(table.concat(offline, ", ")), 1 end
 
-  return {
-    partiesOk = partiesOk, partiesLabel = partiesLabel,
-    clocksOk = clocksOk, clocksLabel = clocksLabel,
-    bmOk = bmOk, bmLabel = bmLabel,
-    healthOk = healthOk, healthLabel = healthLabel,
-    pingAdvice = pingAdvice,
-    allOk = partiesOk and bmOk and healthOk,
-  }
-end
-
-function ns.AllLeadersReadyForRequeue()
-  local S = ns.session
-  if not S or S.inBattle or ns.IsLocalQueued() then return false end
-  local activeN = 0
-  for k = 1, S.maxParties do
-    local p = S.parties[k]
-    if p and p.leader then
-      activeN = activeN + 1
-      local npc = (k == S.mySlot) and select(1, ns.GetLocalBattlemaster()) or (p.bmNpc or "")
-      if npc == "" then return false end
+  local missing, firstBg, firstLeader = {}, nil, nil
+  for _, entry in ipairs(ns.AllSessionLeaders()) do
+    local leader = ns.Display(entry.leader)
+    if entry.party.inRaid then return ("Party %d (%s) is still a raid. Convert it to a party."):format(entry.slot, leader), 1 end
+    local npc, bg = ns.PartyBattlemaster(entry.slot)
+    if npc == "" then
+      if entry.leader == ns.me then return "Open a battlemaster window and keep it open. Don't join the queue yet.", 2 end
+      missing[#missing + 1] = ("Party %d (%s)"):format(entry.slot, leader)
+    elseif bg ~= "" and firstBg and bg ~= firstBg then
+      return ("%s is at %s, but %s is at %s. Meet at one battleground."):format(firstLeader, firstBg, leader, bg), 2
+    elseif bg ~= "" then
+      firstBg, firstLeader = bg, leader
     end
   end
-  return activeN >= 2
+  if #missing > 0 then return ("Waiting for %s to open a battlemaster window."):format(table.concat(missing, ", ")), 2 end
+  return nil
 end
 
 function ns.QueueBlocker()
@@ -828,51 +747,25 @@ function ns.QueueBlocker()
   if not S then return "Join or create a session first." end
   if not ns.IsPartyLeaderInSession() then return "Only a party leader can start the queue." end
   if S.inBattle then return "Finish this battleground first." end
-  local n = ActivePartyCount()
-  if n < 2 then return "At least 2 parties are needed to sync queue." end
-
-  local bracket = ns.SessionBracketProblem()
-  if bracket then return bracket end
-
-  local deserters, mins = ns.SessionDeserters()
-  if #deserters > 0 then
-    return ("%s %s Deserter (%d min)."):format(table.concat(deserters, ", "), #deserters == 1 and "has" or "have", mins)
-  end
-
-  local offline = ns.SessionOfflineMembers()
-  if #offline > 0 then
-    return ("Offline player blocks queue: %s."):format(table.concat(offline, ", "))
-  end
-
   if ns.IsLocalQueued() then return "Leave your current queue first." end
+  return (SessionBlocker())
+end
 
-  local myNpc, myBg = ns.GetLocalBattlemaster()
-  if myNpc == "" then return "Open a battlemaster gossip window and do not queue yet." end
-
-  local missing, firstBg, firstLeader = {}, nil, nil
-  for k = 1, S.maxParties do
-    local p = S.parties[k]
-    if p and p.leader then
-      if p.inRaid then
-        return ("Party %d (%s) is still a raid. Convert to party first."):format(k, ns.Display(p.leader))
-      end
-      local npc = (k == S.mySlot) and myNpc or (p.bmNpc or "")
-      local bg = (k == S.mySlot) and myBg or (p.bmBg or (npc ~= "" and ns.db.battlemasters[npc]) or "")
-      if npc == "" then
-        missing[#missing + 1] = ("Party %d (%s)"):format(k, ns.Display(p.leader))
-      elseif bg ~= "" then
-        if firstBg and bg ~= firstBg then
-          return ("Battleground mismatch: %s is at %s, %s is at %s."):format(firstLeader, firstBg, ns.Display(p.leader), bg)
-        elseif not firstBg then
-          firstBg, firstLeader = bg, ns.Display(p.leader)
-        end
-      end
+-- The one thing to do now as a sentence, and true once the queue can start.
+function ns.NextStep()
+  local S = ns.session
+  if S.pendingJoin then return "Waiting for the host to answer.", false end
+  if not S.mySlot then
+    for _, w in ipairs(S.waitlist) do
+      if w.name == ns.me then return "You are on the list. A party leader invites you when a spot opens.", false end
     end
+    return "Press Join Bench to get on the list.", false
   end
-  if #missing > 0 then
-    return ("Waiting for battlemaster window: %s."):format(table.concat(missing, ", "))
-  end
-  return nil
+  if ns.IsLocalQueued() then return "You are in a queue. Wait for the pop.", false end
+  local blocker, step = SessionBlocker()
+  if blocker then return ("Step %d of 3: %s"):format(step, blocker), false end
+  return ns.IsPartyLeaderInSession() and "Step 3 of 3: Every party is ready. Press Start Queue."
+    or "Step 3 of 3: Every party is ready. A leader starts the queue.", true
 end
 
 function ns.StartSyncedQueue()
@@ -963,7 +856,7 @@ end
 local function RecordSyncSample(slot, kind, delta, mapName, npcId)
   local go = ns.attempt
   if not (go and slot and delta) then return end
-  if mapName and mapName ~= "" and npcId and npcId ~= "" and npcId ~= "0" and ns.db then
+  if mapName and mapName ~= "" and npcId and npcId ~= "" and npcId ~= "0" then
     ns.db.battlemasters[npcId] = mapName
   end
   if kind == "BM" then
@@ -992,6 +885,7 @@ end
 function ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f)
   local S = ns.session
   if not S or ns.NormalizeSessionId(a) ~= S.id then return false end
+  local senderSlot = ns.FindLeaderSlot(sender)
 
   if kind == "PING" then
     local t2 = GetTimePreciseSec()
@@ -1010,16 +904,12 @@ function ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f)
         peer.offset = offset
         peer.at = t3
         ns.peers[sender] = peer
-        for k = 1, S.maxParties do
-          if S.parties[k] and S.parties[k].leader == sender then
-            S.parties[k].syncRttMs = math.floor(rtt * 500 + 0.5)
-            S.parties[k].syncAt = t3
-          end
-        end
         ns.Refresh()
       end
     end
     return true
+  elseif not senderSlot and SYNC_KINDS[kind] then
+    return true -- only this session's party leaders steer the queue
   elseif kind == "GO" then
     if not ns.IsPartyLeaderInSession() then return true end
     local attemptId, secs, targetA, offsetStr = b, tonumber(c) or COUNTDOWN, tonumber(d), e
@@ -1037,7 +927,7 @@ function ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f)
   elseif kind == "GOL" then
     local go = ns.attempt
     local attemptId, targetA, off = b, tonumber(c), tonumber(d)
-    if go and go.id == attemptId and not go.fired and targetA and off then
+    if go and go.id == attemptId and go.starter == sender and not go.fired and targetA and off then
       go.localTarget = targetA + off
       go.fireAt = go.localTarget - (1.5 * EffectiveRttSec())
       go.locked = true
@@ -1049,7 +939,7 @@ function ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f)
   elseif kind == "GOA" then
     local go = ns.attempt
     local attemptId, slot, bmReady = b, tonumber(c), (d == "1")
-    if go and go.id == attemptId and slot then
+    if go and go.id == attemptId and slot == senderSlot then
       go.armed[slot] = bmReady
       if not bmReady and go.starter == ns.me and not go.fired then
         ns.AbortCountdown(("Aborted: Party %d (%s) is not ready at a battlemaster."):format(slot, ns.Display(sender)))
@@ -1083,14 +973,14 @@ function ns.OnSyncMessage(distribution, sender, kind, a, b, c, d, e, f)
     return true
   elseif kind == "BM" or kind == "Q" or kind == "POP" then
     local go = ns.attempt
-    if go and go.id == b then
+    if go and go.id == b and tonumber(c) == senderSlot then
       RecordSyncSample(tonumber(c), kind, tonumber(d), e, f)
     end
     return true
   elseif kind == "V" then
     local go = ns.attempt
     local slot, vote = tonumber(c), d
-    if go and go.id == b and slot and S.parties[slot] and S.parties[slot].leader == sender and (vote == "yes" or vote == "no") then
+    if go and go.id == b and slot == senderSlot and (vote == "yes" or vote == "no") then
       if go.votes[slot] ~= "no" then
         go.votes[slot] = vote
         EvaluateAttempt()
@@ -1124,16 +1014,7 @@ local prevQueueState = "none"
 local function OnGossipChange(isOpen)
   local wasOpen = bmNpc ~= nil
   bmNpc, bmBg = nil, nil
-  if isOpen and QueueOptionId() then
-    local guid = ns.SafeString(UnitGUID("npc"))
-    bmNpc = guid and select(6, strsplit("-", guid)) or "0"
-    local known = (bmNpc ~= "0" and ns.db and ns.db.battlemasters[bmNpc]) or ""
-    bmBg = known ~= "" and known or InferBgFromGossip()
-    if bmNpc ~= "0" and bmBg ~= "" and ns.db and not ns.db.battlemasters[bmNpc] then
-      ns.db.battlemasters[bmNpc] = bmBg
-    end
-    lastBmNpc = bmNpc
-  end
+  if isOpen and QueueOptionId() then ReadBattlemaster() end
   local S = ns.session
   if not (S and ns.IsPartyLeaderInSession()) or S.inBattle then return end
   if not wasOpen and bmNpc then
@@ -1151,7 +1032,7 @@ local function OnBattlefieldStatus()
   local st, mapName, idx = MyQueueState()
   local S, go = ns.session, ns.attempt
 
-  if st == "queued" and lastBmNpc and lastBmNpc ~= "0" and mapName ~= "" and ns.db then
+  if st == "queued" and lastBmNpc and lastBmNpc ~= "0" and mapName ~= "" then
     ns.db.battlemasters[lastBmNpc] = mapName
     if lastBmOpt then ns.db.bmOptions[lastBmNpc] = lastBmOpt end
     if bmNpc == lastBmNpc then bmBg = mapName end
@@ -1162,7 +1043,7 @@ local function OnBattlefieldStatus()
     ns.SetSessionBG(mapName)
   end
 
-  if st == "queued" and go and go.fired and bmNpc and C_GossipInfo and C_GossipInfo.CloseGossip then
+  if st == "queued" and go and go.fired and bmNpc then
     C_GossipInfo.CloseGossip()
   end
 
@@ -1195,7 +1076,7 @@ local function OnBattlefieldStatus()
         RecordSyncSample(S.mySlot, "Q", serverDelta, mapName, lastBmNpc or "0")
         BroadcastAttemptEvent("Q", go.id, S.mySlot, ("%.4f"):format(serverDelta), mapName, lastBmNpc or "0")
       elseif st == "confirm" and not go.c[S.mySlot] then
-        local exp = idx and GetBattlefieldPortExpiration and GetBattlefieldPortExpiration(idx) or 0
+        local exp = idx and GetBattlefieldPortExpiration(idx) or 0
         RecordSyncSample(S.mySlot, "POP", serverDelta)
         BroadcastAttemptEvent("POP", go.id, S.mySlot, ("%.4f"):format(serverDelta), tostring(exp))
       end
